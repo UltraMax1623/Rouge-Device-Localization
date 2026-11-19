@@ -49,7 +49,8 @@
       info.append(element("strong",candidate.mac),element("span",`Channel ${candidate.channel} · ${candidate.count} packets`,"muted"));
       const estimate=batchResults.find(item=>sameMac(item.mac,candidate.mac));
       if (estimate) {
-        info.append(element("span",Number.isFinite(estimate.x) ? `Estimate (${estimate.x.toFixed(2)}, ${estimate.y.toFixed(2)}) m` : estimate.status,"muted"));
+        const method=estimate.method==="weighted-grid" ? "Weighted grid" : "Estimate";
+        info.append(element("span",Number.isFinite(estimate.x) ? `${method} (${estimate.x.toFixed(2)}, ${estimate.y.toFixed(2)}) m` : estimate.status,"muted"));
         if (estimate.samples) {
           info.append(element("span",`Packets at nodes 01–04: ${estimate.samples.map(count=>count ?? "—").join(" / ")}`,"muted"));
         } else if (!Number.isFinite(estimate.x) && Number.isInteger(estimate.anchors)) {
@@ -259,7 +260,9 @@
     }
     if(data.kind==="target") {
       const item=card("target","Target position",data.targetMac,data.position?.status||"unavailable");
-      item.append(element("div",`Position: ${positionText(data.position)} · Receivers: ${data.anchors} · Fit RMSE: ${number(data.position?.fitRmseMeters)} m`,"result-position"));
+      const method=data.position?.method==="weighted-grid" ? "Weighted grid" :
+        `Fit RMSE: ${number(data.position?.fitRmseMeters)} m`;
+      item.append(element("div",`Position: ${positionText(data.position)} · Receivers: ${data.anchors} · ${method}`,"result-position"));
       item.append(element("p",data.message,"result-progress"));
       if(data.positionAlternatives?.length)item.append(table(["POSSIBLE POSITION"],data.positionAlternatives.map(p=>[positionText(p)])));
       return;

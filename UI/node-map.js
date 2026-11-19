@@ -94,7 +94,8 @@
     const report = reports.get(event.target.id());
     if (event.target.hasClass("batch-target")) {
       const point=event.target.data("coordinates");
-      details.textContent=`${event.target.id()}\nRough estimate: (${point.x.toFixed(2)}, ${point.y.toFixed(2)}) m`;
+      const method=point.method==="weighted-grid" ? "Weighted grid" : "Rough estimate";
+      details.textContent=`${event.target.id()}\n${method}: (${point.x.toFixed(2)}, ${point.y.toFixed(2)}) m`;
       return;
     }
     if(!report)return;
@@ -225,7 +226,8 @@
         const scale = graph.scratch("metreScale") || 80;
         if(Number.isFinite(targetResult?.position?.x)&&Number.isFinite(targetResult?.position?.y)) {
           const target=targetResult.targetMac;
-          if(graph.getElementById(target).empty())graph.add({data:{id:target,label:`TARGET\n(${targetResult.position.x.toFixed(2)}, ${targetResult.position.y.toFixed(2)}) m`,coordinates:targetResult.position},classes:"target",position:{x:targetResult.position.x*scale,y:-targetResult.position.y*scale}});
+          const label=targetResult.position.method==="weighted-grid" ? "WEIGHTED GRID" : "TARGET";
+          if(graph.getElementById(target).empty())graph.add({data:{id:target,label:`${label}\n(${targetResult.position.x.toFixed(2)}, ${targetResult.position.y.toFixed(2)}) m`,coordinates:targetResult.position},classes:"target",position:{x:targetResult.position.x*scale,y:-targetResult.position.y*scale}});
           for(const report of sniffReports.values()) {
             const value=report.distances?.[0]?.meters;
             if(Number.isFinite(value)&&!graph.getElementById(report.reporterMac).empty())graph.add({data:{id:`target-${report.reporterMac}`,source:report.reporterMac,target,label:`${value.toFixed(2)} m`},classes:"sniff"});

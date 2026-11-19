@@ -1,6 +1,9 @@
 #pragma once
 #include "target_position.h"
 #include "measured_layout.h"
+#if CONFIG_IDF_TARGET_ESP32S3 && TEST_BOARD_COUNT == 4
+#include "weighted_grid_locator.h"
+#endif
 
 // Root-only command handlers. Normal nodes continue using the existing mesh protocol.
 JsonDocument autoShortlist;
@@ -260,6 +263,34 @@ void processWebControl() {
 }
 
 
+static int weightedGridSide() {
+#if CONFIG_IDF_TARGET_ESP32S3 && TEST_BOARD_COUNT == 4
+  if (!lastLayoutMeasured || !lastNodeCoordinates.valid || webCancelled ||
+      timeSlicing.captureFailure().length()) return 0;
+  const auto &points = lastNodeCoordinates.points;
+  const double rounded = std::round(points[1].x);
+  if (!std::isfinite(rounded) || rounded < 1 || rounded > 3) return 0;
+  const int side = static_cast<int>(rounded);
+  const auto square = Coordinates::measuredSquare(side);
+  for (unsigned i = 0; i < 4; ++i) {
+    const auto &actual = points[i];
+    const auto &expected = square.points[i];
+    if (!actual.valid || !(std::hypot(actual.x - expected.x, actual.y - expected.y) <= 1e-4)) return 0;
+  }
+  return side;
+#else
+  return 0;
+#endif
+}
+
+static Coordinates::Point weightedGridPosition(const float (&rssi)[TEST_BOARD_COUNT], int side) {
+#if CONFIG_IDF_TARGET_ESP32S3 && TEST_BOARD_COUNT == 4
+  float x, y;
+  if (side && Locator::predict(rssi, side, x, y)) return {x, y, true};
+#endif
+  return {};
+}
+
 void finishWebSniff() {
   char target[18];snprintf(target,sizeof(target),"%02X:%02X:%02X:%02X:%02X:%02X",
       webSniffTarget[0],webSniffTarget[1],webSniffTarget[2],webSniffTarget[3],webSniffTarget[4],webSniffTarget[5]);
@@ -296,7 +327,33 @@ void finishWebSniff() {
     if(valid) reading["meters"]=ranges[board-1];else reading["meters"]=nullptr;
     queueCommandEvent(data);
   }
-  const auto targetPosition=Coordinates::locateTarget(lastNodeCoordinates,ranges,TEST_BOARD_COUNT);
+  const int side = weightedGridSide();
+  Coordinates::Point modelPoint{};
+  if (side) {
+    unsigned validWindows = 0;
+    for (unsigned window = 1; window <= expected; ++window) {
+      float rssi[TEST_BOARD_COUNT] = {};
+      const auto reports = sniffCycleReports[String(window)].as<JsonObjectConst>();
+      for (unsigned i = 0; i < TEST_BOARD_COUNT; ++i) {
+        const auto report = reports[configuredMac(i + 1)];
+        const auto mean = report["RSSI"][target];
+        if (strcmp(report["Status"] | "", "ok") == 0 &&
+            (report["Samples"][target] | 0u) > 0 && mean.is<float>()) rssi[i] = mean.as<float>();
+      }
+      // A zero reading signals a missing receiver to the estimator.
+      const auto point = weightedGridPosition(rssi, side);
+      if (!point.valid) continue;
+      modelPoint.x += point.x;
+      modelPoint.y += point.y;
+      ++validWindows;
+    }
+    if (validWindows) modelPoint = {modelPoint.x / validWindows, modelPoint.y / validWindows, true};
+  }
+  Coordinates::Target targetPosition;
+  if (modelPoint.valid) {
+    targetPosition.point = modelPoint;
+    targetPosition.anchors = 4;
+  } else targetPosition = Coordinates::locateTarget(lastNodeCoordinates,ranges,TEST_BOARD_COUNT);
   JsonDocument data;commandEnvelope(data,activeCommandId,"data");data["kind"]="target";
   data["targetMac"]=target;data["layoutRoundId"]=lastCoordinateRound;
   data["layoutBootId"]=layoutBootId;data["layoutRevision"]=layoutRevision;
@@ -304,7 +361,8 @@ void finishWebSniff() {
   if(targetPosition.point.valid) {
     data["position"]["x"]=targetPosition.point.x;data["position"]["y"]=targetPosition.point.y;
     data["position"]["status"]="estimated";
-    data["position"]["fitRmseMeters"]=targetPosition.rmse;
+    if (modelPoint.valid) data["position"]["method"]="weighted-grid";
+    else data["position"]["fitRmseMeters"]=targetPosition.rmse;
   } else { data["position"]["x"]=nullptr;data["position"]["y"]=nullptr;data["position"]["status"]=targetPosition.ambiguous ? "ambiguous" : "unavailable"; }
   if(targetPosition.alternatives[0].valid) {
     JsonArray alternatives=data["positionAlternatives"].to<JsonArray>();
@@ -313,7 +371,8 @@ void finishWebSniff() {
       candidate["x"]=point.x;candidate["y"]=point.y;
     }
   }
-  data["message"]=!lastNodeCoordinates.valid ? "Run Configure to establish anchor positions before locating a target." :
+  data["message"]=modelPoint.valid ? "Weighted-grid estimate from complete four-receiver RSSI windows." :
+      !lastNodeCoordinates.valid ? "Run Configure to establish anchor positions before locating a target." :
       targetPosition.alternatives[0].valid ? "The two receiver ranges allow either marked position." :
       targetPosition.ambiguous ? "A unique position requires readings from three non-collinear receivers." :
       targetPosition.point.valid ? "Target fitted to the active anchor layout." : "The available receiver ranges do not yield a position.";
@@ -367,8 +426,10 @@ void finishAutoBatch() {
   event["layoutBootId"]=layoutBootId;
   event["layoutRevision"]=layoutRevision;
   JsonArray results=event["results"].to<JsonArray>();
+  const int side = weightedGridSide();
   for (size_t i=0;i<autoBatch.size();++i) {
     double ranges[Coordinates::MAX_NODES]={};
+    float rssi[TEST_BOARD_COUNT]={};
     unsigned receivers=0;
     JsonObject row=results.add<JsonObject>();
     JsonArray samples=row["samples"].to<JsonArray>();
@@ -382,19 +443,24 @@ void finishAutoBatch() {
       const unsigned count=reading[0] | 0u;
       samples.add(count);
       if (count<3) continue;
-      const double metres=rssiToDistance(reading[1].as<double>(),report["A"],report["n"]);
+      const auto mean = reading[1];
+      if (mean.is<float>()) rssi[board-1] = mean.as<float>();
+      const double metres=rssiToDistance(mean.as<double>(),report["A"],report["n"]);
       if (std::isfinite(metres) && metres>0) { ranges[board-1]=metres; ++receivers; }
     }
-    const auto position=Coordinates::locateTarget(lastNodeCoordinates,ranges,TEST_BOARD_COUNT);
+    const auto modelPoint = weightedGridPosition(rssi, side);
+    const auto point = modelPoint.valid ? modelPoint :
+        Coordinates::locateTarget(lastNodeCoordinates,ranges,TEST_BOARD_COUNT).point;
     const auto &mac=autoBatch[i].mac;
     char address[18];
     snprintf(address,sizeof(address),"%02X:%02X:%02X:%02X:%02X:%02X",mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
     row["mac"]=address;
-    row["anchors"]=receivers;
-    if (position.point.valid) {
-      row["x"]=position.point.x;
-      row["y"]=position.point.y;
-      row["status"]="Estimated";
+    row["anchors"]=modelPoint.valid ? 4 : receivers;
+    if (point.valid) {
+      row["x"]=point.x;
+      row["y"]=point.y;
+      row["status"]=modelPoint.valid ? "Weighted grid" : "Estimated";
+      if (modelPoint.valid) row["method"]="weighted-grid";
     } else row["status"]=!lastNodeCoordinates.valid ? "Configure nodes first" :
         receivers<3 ? "Insufficient samples" : "Position unavailable";
   }
