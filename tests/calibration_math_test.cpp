@@ -4,7 +4,7 @@
 #include <cstdio>
 
 int main() {
-  std::array<double, 5> readings{};
+  Calibration::DistanceReadings readings{};
   for (unsigned i = 0; i < readings.size(); ++i)
     readings[i] = -47.5 - 10 * 2.7 * std::log10(double(i + 1));
   const auto fit = Calibration::fit(readings);
@@ -13,32 +13,16 @@ int main() {
   assert(std::fabs(fit.n - 2.7) < 1e-10);
   assert(fit.rmse < 1e-10);
   assert(Calibration::checkTraining(fit, readings, readings).passed);
-  auto validation = Calibration::checkValidation(fit, -60, 2,
-      fit.a - 10 * fit.n * std::log10(2.5), fit.a - 10 * fit.n * std::log10(2.5));
-  assert(validation.passed() && validation.mae < 1e-10);
-  validation = Calibration::checkValidation(fit, fit.a, fit.n,
-      fit.a - 10 * fit.n * std::log10(2.5), fit.a - 10 * fit.n * std::log10(2.5));
-  assert(validation.passed()); // Equivalent models need no artificial improvement.
-  const std::array<double, 5> observedForward{{-59.69, -62.97, -68.91, -73.61, -83.42}};
-  const std::array<double, 5> observedReverse{{-59.41, -63.30, -71.12, -71.76, -82.50}};
-  std::array<double, 5> shared{};
-  for (unsigned i = 0; i < 5; ++i) shared[i] = (observedForward[i] + observedReverse[i]) / 2;
-  const auto observedFit = Calibration::fit(shared);
-  assert(observedFit.valid()); // The old RMSE gate alone accepted the field run.
-  const auto observedCheck = Calibration::checkTraining(observedFit, observedForward, observedReverse);
-  assert(!observedCheck.passed && observedCheck.recheck[4]);
-  assert(observedCheck.forward[4] > 7 && observedCheck.reverse[4] > 6.5);
-  for (unsigned i = 0; i < 4; ++i) assert(!observedCheck.recheck[i]);
-  validation = Calibration::checkValidation(observedFit, -60, 2, -68.40, -67.55);
-  assert(validation.withinTolerance && !validation.noRegression && !validation.passed());
-  assert(validation.mae > validation.previousMae + 0.02);
-  validation = Calibration::checkValidation(fit, -60, 2, NAN, -60);
-  assert(!validation.passed());
+  auto directionalOutlier = readings;
+  directionalOutlier[2] -= 20;
+  const auto observedCheck = Calibration::checkTraining(fit, readings, directionalOutlier);
+  assert(!observedCheck.passed && observedCheck.recheck[2]);
+  assert(!observedCheck.recheck[0] && !observedCheck.recheck[1]);
   readings.fill(-50);
   assert(!Calibration::fit(readings).valid());  // No distance response.
-  readings[3] = NAN;
+  readings[2] = NAN;
   assert(!Calibration::fit(readings).valid());
-  readings = {-45, -55, -30, -75, -35};
+  readings = {-45, -55, -30};
   assert(!Calibration::fit(readings).valid());  // Nonphysical / poor fit.
   Calibration::Histogram histogram;
   assert(std::isnan(histogram.trimmedMean()));

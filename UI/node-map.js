@@ -67,9 +67,13 @@
         "z-index": 2, "font-weight": 700, "text-background-color": "#ffffff",
         "text-background-opacity": 0.9, "text-background-padding": 2
       } },
-      { selector: "edge.sniff", style: { "line-color":"#d8a244", "line-style":"dashed" } },
+      { selector: "node.range-estimate", style: {
+        "background-color": "#2474bf", shape: "ellipse", width: 16, height: 16,
+        "text-valign": "top", "text-margin-y": -8, "z-index": 3
+      } },
       { selector: "edge", style: { label: "data(label)", width: 2, "line-color": "#9eafc2",
         "font-size": 11, "text-background-color": "#fff", "text-background-opacity": 0.9 } },
+      { selector: "edge.sniff", style: { "line-color":"#d8a244", "line-style":"dashed" } },
       { selector: ":selected", style: { "border-color": "#ffb020", "line-color": "#ffb020" } }
     ]
   });
@@ -86,6 +90,11 @@
   document.getElementById("mapZoomOut").onclick = () => graph.zoom(graph.zoom()/1.3);
   scrollZoom.onchange = () => graph.userZoomingEnabled(scrollZoom.checked);
   graph.on("tap", "node", event => {
+    if (event.target.hasClass("range-estimate")) {
+      const { x, y } = event.target.data("coordinates");
+      details.textContent = `${event.target.data("targetMac")}\nRange-based estimate: (${x.toFixed(3)}, ${y.toFixed(3)}) m`;
+      return;
+    }
     if(event.target.hasClass("target") && !event.target.hasClass("batch-target") && targetResult) {
       const p=event.target.data("coordinates");
       details.textContent=`Target ${targetResult.targetMac}\nPosition: (${p.x.toFixed(3)}, ${p.y.toFixed(3)}) m\n${targetResult.message}`;
@@ -105,7 +114,12 @@
   graph.on("tap", "edge", event => {
     const edge = event.target;
     if(edge.hasClass("sniff")) {
-      details.textContent=`${edge.source().id()} to target ${edge.target().id()}: ${edge.data("label")} (mean across valid capture cycles)`;
+      const mac = edge.target().data("targetMac") || edge.target().id();
+      details.textContent=`${edge.source().id()} to target ${mac}: ${edge.data("label")} (mean across valid capture cycles)`;
+      return;
+    }
+    if (edge.hasClass("measured-link")) {
+      details.textContent = `${edge.source().id()} to ${edge.target().id()}\nMeasured layout: ${edge.data("label")}`;
       return;
     }
     const lines = [];
@@ -123,6 +137,14 @@
     if (results.every(row=>row.status==="Configure nodes first"))
       return "Run Configure nodes to place targets on the map.";
     return `No positions estimated for ${results.length} shortlisted ${results.length===1?"device":"devices"}. See Discovered devices for details.`;
+  }
+  function addRangeEstimate(mac, point, scale, label) {
+    if (!Number.isFinite(point?.x) || !Number.isFinite(point?.y)) return mac;
+    const id = `range-${mac}`;
+    const coordinates = `(${point.x.toFixed(2)}, ${point.y.toFixed(2)}) m`;
+    graph.add({data:{id,label:`${label}\n${coordinates}`,coordinates:point,targetMac:mac},classes:"target range-estimate",
+      position:{x:point.x*scale,y:-point.y*scale}});
+    return id;
   }
   function render(showBatch=true) {
     const elements = [], placed = new Set(), unavailable = [];
@@ -144,10 +166,22 @@
     }
     const ids = [...placed];
     for (let i=0;i<ids.length;i++) for(let j=i+1;j<ids.length;j++) {
-      const values = [reports.get(ids[i])?.distances?.find(d=>d.targetMac===ids[j])?.meters,
-        reports.get(ids[j])?.distances?.find(d=>d.targetMac===ids[i])?.meters].filter(Number.isFinite);
-      if(values.length) elements.push({ data: { id: `${ids[i]}-${ids[j]}`, source: ids[i], target: ids[j],
-        label: `${(values.reduce((a,b)=>a+b,0)/values.length).toFixed(2)} m` } });
+      const source = reports.get(ids[i]), target = reports.get(ids[j]);
+      const measuredLink = source.position.status === "measured" && target.position.status === "measured";
+      let distance;
+      if (measuredLink) {
+        // The perimeter is 01–02–04–03. Leave the centre clear for the target marker.
+        if (source.board + target.board === 5) continue;
+        distance = Math.hypot(source.position.x - target.position.x, source.position.y - target.position.y);
+      } else {
+        const values = [source.distances?.find(d=>d.targetMac===ids[j])?.meters,
+          target.distances?.find(d=>d.targetMac===ids[i])?.meters].filter(Number.isFinite);
+        if (values.length) distance = values.reduce((a,b)=>a+b,0)/values.length;
+      }
+      if (Number.isFinite(distance)) elements.push({
+        data: { id: `${ids[i]}-${ids[j]}`, source: ids[i], target: ids[j], label: `${distance.toFixed(2)} m` },
+        classes: measuredLink ? "measured-link" : ""
+      });
     }
     graph.elements().remove(); graph.add(elements); fitMap();
     const error = [...reports.values()].find(r=>Number.isFinite(r.position?.fitRmseMeters))?.position.fitRmseMeters;
@@ -161,8 +195,10 @@
     if (showBatch && batchResult && layoutKey===`${batchResult.layoutBootId}:${batchResult.layoutRevision}`) {
       for (const point of batchResult.results) {
         if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || graph.getElementById(point.mac).nonempty()) continue;
-        graph.add({data:{id:point.mac,label:point.mac,coordinates:point},classes:"target batch-target",
+        const label = point.method === "weighted-grid" ? `${point.mac}\nWeighted grid` : point.mac;
+        graph.add({data:{id:point.mac,label,coordinates:point},classes:"target batch-target",
           position:{x:point.x*scale,y:-point.y*scale}});
+        addRangeEstimate(point.mac, point.rangePosition, scale, `Range-based · ${point.mac.slice(-5)}`);
       }
       status.textContent=batchMapStatus();
       fitMap();
@@ -187,6 +223,8 @@
       if(snapshot.stale || !Number.isInteger(snapshot.layoutRevision))return;
       const key=`${snapshot.layoutBootId}:${snapshot.layoutRevision}`;
       if(key===layoutKey)return;
+      if(targetResult && targetResult.layoutBootId===snapshot.layoutBootId &&
+          snapshot.layoutRevision < targetResult.layoutRevision) return;
       layoutKey=key;
       reports.clear();
       if(targetResult && key!==`${targetResult.layoutBootId}:${targetResult.layoutRevision}`) {
@@ -194,14 +232,17 @@
       }
       for(const node of snapshot.nodes||[]) {
         if(Number.isFinite(node.x)&&Number.isFinite(node.y))reports.set(node.mac,{
-          reporterMac:node.mac,status:snapshot.layoutSource,distances:[],
+          reporterMac:node.mac,board:node.board,status:snapshot.layoutSource,
+          distances:snapshot.nodes.filter(peer=>peer.board!==node.board &&
+            Number.isFinite(node.rangesMeters?.[peer.board-1]) && node.rangesMeters[peer.board-1]>0)
+            .map(peer=>({targetMac:peer.mac,meters:node.rangesMeters[peer.board-1]})),
           position:{x:node.x,y:node.y,status:snapshot.layoutSource,fitRmseMeters:snapshot.layoutFitRmseMeters}
         });
       }
       applyConfigureDistances();
       render();
       if(!reports.size)status.textContent="Run Configure to establish anchor positions.";
-      if(pendingSniffEnd && targetResult) this.event({command:"sniff",phase:"end"});
+      if(pendingSniffEnd && targetResult) this.event({command:pendingSniffEnd,phase:"end"});
     },
     event(event) {
     if(["sniff","autoscan","focus"].includes(event.command)) {
@@ -220,17 +261,19 @@
       if(event.phase === "data" && event.kind === "target")targetResult=event;
       if(event.phase === "end") {
         if(event.command==="autoscan" && !targetResult) return;
-        pendingSniffEnd=Boolean(targetResult && layoutKey!==`${targetResult.layoutBootId}:${targetResult.layoutRevision}`);
+        pendingSniffEnd=targetResult && layoutKey!==`${targetResult.layoutBootId}:${targetResult.layoutRevision}` ? event.command : false;
         if(pendingSniffEnd)return;
         render(event.command!=="focus");
         const scale = graph.scratch("metreScale") || 80;
         if(Number.isFinite(targetResult?.position?.x)&&Number.isFinite(targetResult?.position?.y)) {
           const target=targetResult.targetMac;
-          const label=targetResult.position.method==="weighted-grid" ? "WEIGHTED GRID" : "TARGET";
+          const label=targetResult.position.method==="weighted-grid" ? "WEIGHTED GRID" : "RANGE-BASED";
           if(graph.getElementById(target).empty())graph.add({data:{id:target,label:`${label}\n(${targetResult.position.x.toFixed(2)}, ${targetResult.position.y.toFixed(2)}) m`,coordinates:targetResult.position},classes:"target",position:{x:targetResult.position.x*scale,y:-targetResult.position.y*scale}});
-          for(const report of sniffReports.values()) {
+          const rangeTarget = addRangeEstimate(target, targetResult.rangePosition, scale, "RANGE-BASED");
+          const showRanges = rangeTarget !== target || targetResult.position.method !== "weighted-grid";
+          for(const report of showRanges ? sniffReports.values() : []) {
             const value=report.distances?.[0]?.meters;
-            if(Number.isFinite(value)&&!graph.getElementById(report.reporterMac).empty())graph.add({data:{id:`target-${report.reporterMac}`,source:report.reporterMac,target,label:`${value.toFixed(2)} m`},classes:"sniff"});
+            if(Number.isFinite(value)&&!graph.getElementById(report.reporterMac).empty())graph.add({data:{id:`target-${report.reporterMac}`,source:report.reporterMac,target:rangeTarget,label:`${value.toFixed(2)} m`},classes:"sniff"});
           }
           status.textContent=targetResult.message;
         } else status.textContent=targetResult?.message||"No target position available. Check traffic and Configure anchor positions.";
@@ -249,9 +292,12 @@
     if(event.phase==="data" && event.layoutRevision!=null)configureResult.reports.set(event.reporterMac,event);
     if(event.phase==="end") {
       configureResult.status=event.status;
+      if(event.status!=="success") {
+        status.textContent="Configure ended without applying a new layout.";
+        return;
+      }
       applyConfigureDistances();
       render();
-      if(event.status!=="success")status.textContent="Configure ended without applying a new layout.";
     }
   } };
 })();

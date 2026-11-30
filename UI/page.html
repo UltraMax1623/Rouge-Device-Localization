@@ -163,6 +163,9 @@
     #targetChannel { width: 90px; }
     #targetMac { width: 180px; }
     #autoScanStatus { margin: 0; align-self: center; font-size: 13px; }
+    #scanRounds > div + div { margin-top: 1rem; border-top: 1px solid #ced9e0; padding-top: .75rem; }
+    #scanRounds h3 { margin: 0 0 .4rem; }
+    #scanRounds p { margin: .3rem 0; overflow-wrap: anywhere; }
     #autoScanShortlist:empty, #message:empty { display: none; }
     #autoScanShortlist { max-height: 300px; overflow: auto; }
     .candidate-list { list-style: none; padding: 0; margin: 0; }
@@ -461,7 +464,7 @@
         </form>
         <div id="autoControls" hidden>
           <button id="autoScanButton" data-command type="button">Auto Scan</button>
-          <button id="resumeAutoScanButton" type="button" hidden>Clear focus &amp; resume Auto Scan</button>
+          <button id="resumeAutoScanButton" type="button" hidden>Switch to normal scan</button>
           <button id="stopAutoScanButton" type="button" class="secondary" disabled>Stop Auto Scan</button>
           <p id="autoScanStatus" role="status">Ready to scan</p>
         </div>
@@ -549,7 +552,7 @@
           <div class="command-form">
             <label for="boardSelect">Pair with normal board</label>
             <select id="boardSelect"><option value="2">Node 02</option></select>
-            <p>Follow the 1–5 m placement prompts, then validate at 2.5 m. Review before saving.</p>
+            <p>Measure at 1, 2, and 3 m, then review the fit before saving.</p>
             <button id="calibrateButton" data-command type="button">Start calibration</button>
           </div>
           <div id="calibrationReview" class="command-form" hidden>
@@ -557,7 +560,8 @@
             <p id="sessionHint" class="muted">Placement and review actions appear during a session.</p>
             <div class="buttons session-buttons"><button id="nextButton" type="button" disabled>Next placement</button><button id="saveButton" type="button" disabled>Save A/n</button><button id="retryButton" class="secondary" type="button" disabled>Retry calibration</button></div>
             <label for="remeasureDistance">Remeasure distance in metres</label>
-            <div class="remeasure-row"><select id="remeasureDistance"><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option></select><button id="remeasureButton" class="secondary" type="button" disabled>Remeasure</button></div>
+            <div class="remeasure-row"><select id="remeasureDistance"><option>1</option><option>2</option><option>3</option></select><button id="remeasureButton" class="secondary" type="button" disabled>Remeasure</button></div>
+            <p id="remeasureHint" class="muted">Remeasure is available during fit review. After selecting a distance and clicking Remeasure, place the boards and click Next placement to start the capture.</p>
           </div>
         </details>
         <div id="activeCommandActions" hidden>
@@ -577,6 +581,9 @@
       <section class="card">
         <h2>Command result</h2>
         <div id="commandResult" aria-live="polite">No command results yet.</div>
+      </section>
+      <section id="scanRounds" class="card" hidden aria-label="Auto Scan rounds">
+        <div id="currentScanRound"></div><div id="previousScanRound"></div>
       </section>
       <section id="autoScanShortlist" class="card" hidden></section>
       </div>

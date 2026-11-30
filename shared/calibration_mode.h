@@ -33,6 +33,16 @@ class CalibrationMode {
   }
   const char *outcome() const { return outcome_; }
   uint32_t modelRevision() const { return revision_; }
+  static bool validParameters(double a, double exponent) {
+    return std::isfinite(a) && a >= -100 && a <= -10 &&
+        std::isfinite(exponent) && exponent >= 0.5 && exponent <= 6;
+  }
+  bool saveManualModel(double a, double exponent) {
+    if (!timeSlicing.isRoot() || active() || timeSlicing.busy() || !validParameters(a, exponent)) return false;
+    if (!commitModel(a, exponent)) return false;
+    FW_LOG("[AN] Saved manual model: A=%.4f n=%.4f; synchronizing nodes", A, n);
+    return true;
+  }
   bool webControl(const String &action) {
     if (!localSession()) return false;
     if (action == "cancel") {
@@ -43,7 +53,7 @@ class CalibrationMode {
     if (action == "next" && state_ == State::Wait) { command("next"); return true; }
     if (!diagnostic_ && state_ == State::Review &&
         (action == "retry" || (action == "save" && acceptable_) ||
-         (action.length() == 11 && action.startsWith("remeasure ") && action[10] >= '1' && action[10] <= '5'))) {
+         (action.length() == 11 && action.startsWith("remeasure ") && action[10] >= '1' && action[10] <= '0' + Calibration::fitPointCount))) {
       command(action.c_str());
       return action != "save" || state_ == State::Save;
     }
@@ -62,14 +72,9 @@ class CalibrationMode {
     if (std::isfinite(candidate_.a)) doc["candidateA"] = candidate_.a;
     if (std::isfinite(candidate_.n)) doc["candidateN"] = candidate_.n;
     if (std::isfinite(candidate_.rmse)) doc["fitRmseDb"] = candidate_.rmse;
-    if (validationRun_) {
-      doc["validation"]["rootMeters"]=validation_.forward;doc["validation"]["nodeMeters"]=validation_.reverse;
-      doc["validation"]["meanErrorMeters"]=validation_.mae;doc["validation"]["previousErrorMeters"]=validation_.previousMae;
-      doc["validation"]["passed"]=validation_.passed();
-    }
     if (diagnostic) doc["radioChecks"].set(diagnosticEvidence_);
     doc["message"] = state_ == State::Wait ? placementMessage_ :
-        state_ == State::Review ? (acceptable_ ? "Validation accepted. Save, retry, or remeasure a distance." : "Fit rejected. Retry or remeasure; the current model is retained.") :
+        state_ == State::Review ? (acceptable_ ? "Fit accepted. Save, retry, or remeasure a distance." : "Fit rejected. Retry or remeasure; the current model is retained.") :
         state_ == State::Identify ? "Identifying the selected pair; waiting for the selected board's reply." :
         state_ == State::Settle ? "Keep the pair stationary. The root checks the mesh, then measures for 10 seconds in each direction." :
         state_ == State::Save ? "Saved on root; waiting for nodes to acknowledge the model." : "Session ended.";
@@ -84,7 +89,8 @@ class CalibrationMode {
       if (pending.length()) doc["message"] = String("Model saved on Root 01. Waiting for A/n acknowledgements from ") + pending;
     }
     JsonArray readings = doc["readings"].to<JsonArray>();
-    for (unsigned i=0;i<5;++i) {
+    const unsigned rowCount = diagnostic ? diagnosticForward_.size() : forward_.size();
+    for (unsigned i = 0; i < rowCount; ++i) {
       JsonObject row=readings.add<JsonObject>(); row["distanceMeters"]=diagnostic ? double(diagnosticDistance_) : double(i+1);
       row["window"]=i+1;
       const double f=diagnostic ? diagnosticForward_[i] : forward_[i];
@@ -136,12 +142,12 @@ class CalibrationMode {
     selected_ = board; session_ = newId(); point_ = attempt_ = 0;
     outcome_ = "running";
     candidate_ = {}; forwardFit_ = {}; reverseFit_ = {};
-    validationRun_=false;diagnosticEvidence_.clear();
+    diagnosticEvidence_.clear();
     forward_.fill(NAN); reverse_.fill(NAN);
     diagnostic_ = diagnostic; diagnosticDistance_ = fixedDistance; diagnosticRound_ = 0;
     diagnosticForward_.fill(NAN); diagnosticReverse_.fill(NAN);
     diagnosticForwardValid_.fill(false); diagnosticReverseValid_.fill(false);
-    baselineA_ = A; baselineN_ = n; remeasuring_ = acceptable_ = false;
+    remeasuring_ = acceptable_ = false;
     abort_ = false; state_ = State::Identify; identifySince_ = millis();
     stateSince_ = lastWaitLogMs_ = millis(); lastSend_ = millis() - 1000;
     syncPending_ = true; syncAttempts_ = 0;
@@ -174,36 +180,30 @@ class CalibrationMode {
       FW_LOG("[AN] Settling for 2 seconds; keep boards stationary");
     } else if (text == "retry" && state_ == State::Review) {
       forward_.fill(NAN);reverse_.fill(NAN);
-      candidate_={};forwardFit_={};reverseFit_={};validationRun_=false;
+      candidate_={};forwardFit_={};reverseFit_={};
       point_ = attempt_ = 0; remeasuring_ = acceptable_ = false; prompt();
     } else if (state_ == State::Review && std::strncmp(text.c_str(), "remeasure ", 10) == 0) {
       const char *distance = text.c_str() + 10;
       while (*distance == ' ' || *distance == '\t') ++distance;
-      if (*distance < '1' || *distance > '5' || distance[1]) {
-        FW_LOG("[AN] Use remeasure <distance 1..5>");
+      if (*distance < '1' || *distance > '0' + Calibration::fitPointCount || distance[1]) {
+        FW_LOG("[AN] Use remeasure <distance 1..3>");
         return;
       }
       point_ = uint8_t(*distance - '1'); attempt_ = 0;
-      validationRun_=false;
       remeasuring_ = true; acceptable_ = false;
       FW_LOG("[AN] Reposition the pair and check antenna orientation/path; other distance readings are retained");
       prompt();
     } else if (text == "save" && state_ == State::Review && acceptable_) {
-      // Commit one blob before changing the active globals. A failed write
-      // leaves the previous runtime model untouched.
-      const uint32_t revision = newId();
-      if (!store(candidate_.a, candidate_.n, revision)) {
+      if (!commitModel(candidate_.a, candidate_.n)) {
         FW_LOG("[AN] NVS write failed; old A/n remain active. Retry save or cancel");
         return;
       }
-      A = candidate_.a; n = candidate_.n; revision_ = revision; persisted_ = true;
-      state_ = State::Save; stateSince_ = lastWaitLogMs_ = millis(); lastSend_ = millis() - 1000;
-      syncPending_ = true; syncAttempts_ = 0;
+      state_ = State::Save; stateSince_ = lastWaitLogMs_ = millis();
       FW_LOG("[AN] Saved and updated root globals: A=%.4f n=%.4f; waiting for node acknowledgements\n", A, n);
     } else {
       FW_LOG(state_ == State::Review
-          ? (acceptable_ ? "[AN] Use save | remeasure <1..5> | retry | cancel"
-                         : "[AN] Save blocked: use remeasure <1..5> | retry | cancel")
+          ? (acceptable_ ? "[AN] Use save | remeasure <1..3> | retry | cancel"
+                         : "[AN] Save blocked: use remeasure <1..3> | retry | cancel")
           : "[AN] Use next when prompted, or cancel; conf/sniff are unavailable during calibration");
     }
   }
@@ -391,12 +391,9 @@ class CalibrationMode {
   const char *placementMessage_ = "";
   bool persisted_ = false, acceptable_ = false, abort_ = false;
   bool remeasuring_ = false;
-  double baselineA_ = -60, baselineN_ = 2;
   bool diagnostic_ = false;
   const char *outcome_ = "idle";
   JsonDocument diagnosticEvidence_;
-  Calibration::ValidationCheck validation_;
-  bool validationRun_=false;
   uint8_t diagnosticDistance_ = 1, diagnosticRound_ = 0;
   std::array<double, 5> diagnosticForward_{}, diagnosticReverse_{};
   std::array<bool, 5> diagnosticForwardValid_{}, diagnosticReverseValid_{};
@@ -404,12 +401,21 @@ class CalibrationMode {
   bool identificationAnnounced_ = false;
   uint8_t syncAttempts_ = 0;
   uint32_t syncEpoch_ = 0, remoteSyncEpoch_ = 0;
-  std::array<double, 5> forward_{}, reverse_{};
+  Calibration::DistanceReadings forward_{}, reverse_{};
   Calibration::Fit candidate_, forwardFit_, reverseFit_;
   static uint32_t newId() { uint32_t id; do { id = esp_random(); } while (!id); return id; }
-  static bool validParameters(double a, double exponent) {
-    return std::isfinite(a) && a >= -100 && a <= -10 &&
-        std::isfinite(exponent) && exponent >= 0.5 && exponent <= 6;
+  bool commitModel(double a, double exponent) {
+    // Persist both parameters before updating the active model.
+    const uint32_t revision = newId();
+    if (!store(a, exponent, revision)) return false;
+    A = a;
+    n = exponent;
+    revision_ = revision;
+    persisted_ = true;
+    syncPending_ = true;
+    syncAttempts_ = 0;
+    lastSend_ = millis() - 1000;
+    return true;
   }
   static bool validBlob(const Blob &blob) {
     return blob.magic == 0x414E3031 && blob.revision && validParameters(blob.a, blob.exponent);
@@ -487,7 +493,7 @@ class CalibrationMode {
     send(doc);
   }
   double distance() const {
-    return diagnostic_ ? double(diagnosticDistance_) : point_ < 5 ? double(point_ + 1) : 2.5;
+    return diagnostic_ ? double(diagnosticDistance_) : double(point_ + 1);
   }
   void prompt() {
     state_ = State::Wait;
@@ -496,8 +502,7 @@ class CalibrationMode {
       FW_LOG("[DIAG] Place the pair %.1f m apart. Keep both boards fixed for ALL five windows. Enter next | cancel\n", distance());
       return;
     }
-    FW_LOG("[AN] %sPlace selected boards %.1f metres apart, same plane. Enter next | cancel\n",
-                  point_ == 5 ? "Validation: " : "", distance());
+    FW_LOG("[AN] Place selected boards %.1f metres apart, same plane. Enter next | cancel\n", distance());
   }
   void finish(bool saved, bool distributed = true) {
     const bool diagnosticComplete = diagnostic_ && diagnosticRound_ == 5 && !abort_;
@@ -562,51 +567,40 @@ class CalibrationMode {
       }
       return;
     }
-    if (point_ < 5) {
-      forward_[point_] = forward; reverse_[point_] = reverse;
-      if (remeasuring_) { point_ = 5; remeasuring_ = false; }
-      else if (++point_ < 5) { prompt(); return; }
-      forwardFit_ = Calibration::fit(forward_); reverseFit_ = Calibration::fit(reverse_);
-      std::array<double, 5> shared{};
-      for (unsigned i = 0; i < 5; ++i) shared[i] = (forward_[i] + reverse_[i]) / 2;
-      candidate_ = Calibration::fit(shared);
-      validationRun_=false;
-      printFit("Root receiving", forwardFit_); printFit("Node receiving", reverseFit_);
-      printFit("Shared baseline", candidate_);
-      acceptable_ = forwardFit_.valid() && reverseFit_.valid() && candidate_.valid();
-      const auto check = Calibration::checkTraining(candidate_, forward_, reverse_);
-      FW_LOG("[AN] Distance checks (candidate estimates; old model remains active):");
-      for (unsigned i = 0; i < 5; ++i) {
-        FW_LOG("[AN] Actual %u m -> %.2f / %.2f m%s\n", i + 1,
-                      check.forward[i], check.reverse[i], check.recheck[i] ? " RECHECK (>30% error)" : "");
-      }
-      if (!check.passed) {
-        acceptable_ = false;
-        FW_LOG("[AN] Model cannot explain all distances within 30%; remeasure flagged distances. No readings were discarded");
-      }
-      if (std::fabs(forwardFit_.a - reverseFit_.a) > 6 ||
-          std::fabs(forwardFit_.n - reverseFit_.n) > 1) {
-        FW_LOG("[AN] Large directional disagreement; shared model rejected"); acceptable_ = false;
-      }
-      if (!acceptable_) {
-        FW_LOG("[AN] Fit rejected: requires A -100..-10, n 0.5..6, RMSE <=4 dB and all distance checks. Use remeasure <1..5> | retry | cancel");
-        state_ = State::Review;
-      } else prompt();
-    } else {
-      const auto check = Calibration::checkValidation(candidate_, baselineA_, baselineN_, forward, reverse);
-      validation_=check;validationRun_=true;
-      FW_LOG("[AN] Validation actual=2.50 m; fitted=%.2f / %.2f m; previous=%.2f / %.2f m\n",
-                    check.forward, check.reverse, check.previousForward, check.previousReverse);
-      FW_LOG("[AN] Validation mean absolute error: fitted=%.3f m, previous=%.3f m\n",
-                    check.mae, check.previousMae);
-      acceptable_ = check.passed();
-      state_ = State::Review;
-      if (!check.withinTolerance) FW_LOG("[AN] Validation failed: exceeds 30% distance error");
-      if (!check.noRegression) FW_LOG("[AN] Validation failed: candidate error exceeds previous model (2 cm allowance)");
-      FW_LOG(acceptable_
-          ? "[AN] Validation accepted at this point; no accuracy claim for other locations. Use save | remeasure <1..5> | retry | cancel"
-          : "[AN] Previous globals/NVS retained. Use remeasure <1..5> | retry | cancel");
+    forward_[point_] = forward;
+    reverse_[point_] = reverse;
+    if (!remeasuring_ && point_ + 1u < Calibration::fitPointCount) {
+      ++point_;
+      prompt();
+      return;
     }
+    remeasuring_ = false;
+    forwardFit_ = Calibration::fit(forward_); reverseFit_ = Calibration::fit(reverse_);
+    Calibration::DistanceReadings shared{};
+    for (unsigned i = 0; i < Calibration::fitPointCount; ++i) shared[i] = (forward_[i] + reverse_[i]) / 2;
+    candidate_ = Calibration::fit(shared);
+
+    printFit("Root receiving", forwardFit_); printFit("Node receiving", reverseFit_);
+    printFit("Shared baseline", candidate_);
+    acceptable_ = forwardFit_.valid() && reverseFit_.valid() && candidate_.valid();
+    const auto check = Calibration::checkTraining(candidate_, forward_, reverse_);
+    FW_LOG("[AN] Distance checks (candidate estimates; old model remains active):");
+    for (unsigned i = 0; i < Calibration::fitPointCount; ++i) {
+      FW_LOG("[AN] Actual %u m -> %.2f / %.2f m%s\n", i + 1,
+                    check.forward[i], check.reverse[i], check.recheck[i] ? " RECHECK (>30% error)" : "");
+    }
+    if (!check.passed) {
+      acceptable_ = false;
+      FW_LOG("[AN] Model cannot explain all distances within 30%; remeasure flagged distances. No readings were discarded");
+    }
+    if (std::fabs(forwardFit_.a - reverseFit_.a) > 6 ||
+        std::fabs(forwardFit_.n - reverseFit_.n) > 1) {
+      FW_LOG("[AN] Large directional disagreement; shared model rejected"); acceptable_ = false;
+    }
+    state_ = State::Review;
+    FW_LOG(acceptable_
+        ? "[AN] Fit accepted at measured distances. Use save | remeasure <1..3> | retry | cancel"
+        : "[AN] Fit rejected. Use remeasure <1..3> | retry | cancel");
   }
   static void printFit(const char *label, const Calibration::Fit &fit) {
     FW_LOG("[AN] %s: A=%.4f dBm, n=%.4f, RMSE=%.3f dB\n", label, fit.a, fit.n, fit.rmse);

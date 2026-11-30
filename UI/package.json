@@ -1,7 +1,7 @@
 {
   "scripts": {
     "start": "node server.js",
-    "test": "node test_commands.js && node test_conf_lifecycle.js && node test_mesh_channel.js"
+    "test": "node test_commands.js && node test_conf_lifecycle.js && node test_mesh_channel.js && node test_root_control.js && node test_node_map.js"
   },
   "dependencies": {
     "cytoscape": "^3.30.4",

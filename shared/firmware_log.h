@@ -1,4 +1,8 @@
 #pragma once
+#include "log_history.h"
+#if defined(ARDUINO)
+#include <Arduino.h>
+#endif
 
 #if FIRMWARE_DEBUG
 #include <Arduino.h>
@@ -14,6 +18,9 @@ inline unsigned dropped = 0;
 
 template <typename... Args>
 void append(const char *format, Args... args) {
+  char historyLine[NodeLogHistory::lineSize];
+  std::snprintf(historyLine, sizeof(historyLine), format, args...);
+  NodeLogHistory::history.append(millis(), historyLine);
   if (count == capacity) {
     ++dropped;
     return;
@@ -56,5 +63,14 @@ inline void flush() {
 }
 #define FW_LOG(...) FirmwareTrace::log(__VA_ARGS__)
 #else
-#define FW_LOG(...) do {} while (0)
+namespace FirmwareHistoryOnly {
+inline void log() {}
+inline void log(const char *message) { NodeLogHistory::history.append(millis(), message); }
+template <typename... Args> void log(const char *format, Args... args) {
+  char line[NodeLogHistory::lineSize];
+  snprintf(line, sizeof(line), format, args...);
+  NodeLogHistory::history.append(millis(), line);
+}
+}
+#define FW_LOG(...) FirmwareHistoryOnly::log(__VA_ARGS__)
 #endif

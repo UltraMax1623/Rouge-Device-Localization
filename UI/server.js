@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 const { WebSocketServer, WebSocket } = require("ws");
+const rootControl = require("./root-control").createRootControl();
 
 const HOST = "0.0.0.0";
 const PORT = Number(process.env.PORT || 3000);
@@ -58,12 +59,40 @@ let autoShortlist = null;
 let lastAutoBatch = null;
 let queuedFocus = null;
 let autoLoop = false;
-let focusedMac = null;
+let focusSelection = null;
+let focusFailures = 0;
+let roundNumber = 0;
+let currentRound = null, previousRound = null;
+let pauseReason = "";
+
+function finishScanRound(event) {
+  if (currentRound?.id !== event.commandId) return;
+  currentRound.status = event.status;
+  currentRound.message = event.message || currentRound.error || currentRound.resultMessage || event.status;
+  previousRound = currentRound;
+  currentRound = null;
+  autoNextAt = Date.now() + AUTO_RESTART_DELAY_MS;
+  if (!autoLoop) return;
+  if (event.status === "interrupted" || (event.status !== "success" &&
+      (["START_ACK_FAILED","CAPTURE_MESH_FAILURE"].includes(previousRound.errorCode) ||
+       /not acknowledged by board|radio capture failed|mesh (?:restart|recovery) failed|could not send the start acknowledgement|^Receiver [\da-f:]+: /i.test(previousRound.message)))) {
+    pauseReason = previousRound.message;
+    autoLoop = false;
+    focusSelection = queuedFocus = null;
+  } else if (previousRound.mode === "focus" && focusSelection?.mac === previousRound.mac) {
+    focusFailures = event.status === "success" ? 0 : focusFailures + 1;
+    if (focusFailures >= 2) {
+      previousRound.message += " - Two consecutive failed rounds. Returning to normal scan.";
+      focusSelection = null;
+      focusFailures = 0;
+    }
+  }
+}
 let autoNextAt = 0;
 const AUTO_RESTART_DELAY_MS = 3500;
 
 function publishFocusQueue(socket) {
-  const message = { type: "focus_queue", selection: queuedFocus, autoLoop, focusedMac };
+  const message = { type: "focus_queue", selection: queuedFocus, autoLoop, focusedMac: focusSelection?.mac ?? null, currentRound, previousRound, pauseReason };
   if (socket) socket.send(JSON.stringify(message));
   else broadcast(message);
 }
@@ -74,16 +103,13 @@ function dispatchQueuedFocus() {
   if (!queuedFocus && !autoLoop) return;
   if (!networkStatus || networkStatus.stale || !networkStatus.modelSynced ||
       !networkStatus.nodes?.length || !networkStatus.nodes.every(node => node.online)) return;
-  if (!queuedFocus) {
-    startCommand("autoscan",{});
-    return;
+  if (queuedFocus) {
+    focusSelection = queuedFocus;
+    queuedFocus = null;
+    focusFailures = 0;
   }
-  const selection = queuedFocus;
-  queuedFocus = null;
-  autoLoop = false;
-  focusedMac = selection.mac;
-  startCommand("focus", { ...selection, queued: true });
-  publishFocusQueue();
+  if (focusSelection) startCommand("focus", { ...focusSelection, queued: true });
+  else startCommand("autoscan",{});
 }
 setInterval(dispatchQueuedFocus,500).unref();
 
@@ -116,6 +142,11 @@ function ensureCommandReady() {
 function startCommand(command,params,commandId=randomUUID()) {
   ensureCommandReady();commandHistory=[];activeCommandId=commandId;activeCommandName=command;pendingControl=null;
   activeTargetMac=command==="focus" ? params.mac : null;
+  if (command==="autoscan" || command==="focus") {
+    currentRound = { number: ++roundNumber, id: commandId, mode: command, mac: activeTargetMac,
+      channel: params.channel, status: "Waiting for root", results: [] };
+    publishFocusQueue();
+  }
   publishCommandLock();activeCommandTimer=setTimeout(finishTimedOutCommand,COMMAND_TIMEOUT_MS);
   deviceSocket.send(JSON.stringify({type:"command",command,commandId,params}),error=>{
     if(error&&activeCommandId===commandId)finishTimedOutCommand();
@@ -123,14 +154,20 @@ function startCommand(command,params,commandId=randomUUID()) {
   return {command,commandId,status:"sent"};
 }
 
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
   if (!localOperator(req)) return sendText(res,403,"Open the dashboard on the PC running the backend.");
+  if (await rootControl(req, res)) return;
+  if (req.method === "GET" && req.url === "/root") {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+    return fs.createReadStream(path.join(__dirname, "root.html")).pipe(res);
+  }
   const assets = {
     "/assets/cytoscape.js": path.join(__dirname, "node_modules/cytoscape/dist/cytoscape.min.js"),
     "/assets/node-map.js": path.join(__dirname, "node-map.js"),
     "/assets/dashboard.js": path.join(__dirname, "dashboard.js")
     ,"/assets/collection.js": path.join(__dirname,"collection.js")
     ,"/assets/collection.css": path.join(__dirname,"collection.css")
+    ,"/assets/root-dashboard.js": path.join(__dirname,"root-dashboard.js")
   };
   if (req.method === "GET" && assets[req.url]) {
     if (!fs.existsSync(assets[req.url])) return sendText(res, 404, "Run npm install in UI.");
@@ -164,7 +201,8 @@ const server = http.createServer((req, res) => {
         queuedFocus = null;
         publishFocusQueue();
       }
-      if (action === "cancel" && activeCommandName === "autoscan") {
+      if (action === "cancel" && ["autoscan","focus"].includes(activeCommandName)) {
+        focusSelection = null;
         autoLoop = false;
         publishFocusQueue();
       }
@@ -183,6 +221,7 @@ const server = http.createServer((req, res) => {
 
   if (req.method === "DELETE" && req.url === "/api/auto-loop") {
     autoLoop = false;
+    focusSelection = null;
     queuedFocus = null;
     publishFocusQueue();
     return jsonReply(res, 200, { status: "stopped" });
@@ -190,7 +229,7 @@ const server = http.createServer((req, res) => {
 
   if (req.method === "PUT" && req.url === "/api/auto-loop") {
     queuedFocus = null;
-    focusedMac = null;
+    focusSelection = null; focusFailures = 0; pauseReason = "";
     autoLoop = true;
     publishFocusQueue();
     dispatchQueuedFocus();
@@ -219,6 +258,7 @@ const server = http.createServer((req, res) => {
         const candidate = autoShortlist?.commandId === params.scanId && Date.now() < autoShortlist.expiresAt &&
           autoShortlist.candidates?.some(row => row.mac.replace(/[:-]/g, "").toUpperCase() === params.mac && row.channel === params.channel);
         if (!candidate) return sendText(res, 409, "Select a candidate from a fresh Auto Scan.");
+        autoLoop = true; pauseReason = "";
         queuedFocus = params;
         publishFocusQueue();
         dispatchQueuedFocus();
@@ -234,7 +274,7 @@ const server = http.createServer((req, res) => {
 
       if (command === "autoscan") {
         autoLoop = true;
-        focusedMac = null;
+        focusSelection = null; focusFailures = 0; pauseReason = "";
         queuedFocus = null;
         autoNextAt = 0;
         publishFocusQueue();
@@ -326,6 +366,7 @@ webSockets.on("connection", (socket, request) => {
           const ended = { type: "command_event", commandId: activeCommandId,
             command: activeCommandName, phase: "end", status: "interrupted",
             message: "The root has no active work or retained result for this command." };
+          finishScanRound(ended); publishFocusQueue();
           commandHistory.push(ended);
           broadcast(ended);
           pendingControl = null;
@@ -382,14 +423,27 @@ webSockets.on("connection", (socket, request) => {
           autoShortlist = message;
         }
         if (message.command === "autoscan" && message.kind === "batch") lastAutoBatch = message;
+        if (currentRound?.id === message.commandId) {
+          message.roundNumber = currentRound.number;
+          if (message.phase === "error") {
+            currentRound.errorCode = message.code;
+            currentRound.error = message.message || message.code;
+          }
+          if (message.kind === "batch") currentRound.results = message.results || [];
+          if (message.kind === "target") {
+            currentRound.results = [{ mac: message.targetMac, ...message.position, status: message.message }];
+            currentRound.resultMessage = message.message;
+          }
+          currentRound.status = message.message || (message.phase === "start" ? "Running" : currentRound.status);
+          if (message.phase !== "end") publishFocusQueue();
+        }
         commandHistory.push(message);
         broadcast(message);
         clearTimeout(activeCommandTimer);
         activeCommandTimer = setTimeout(finishTimedOutCommand, COMMAND_TIMEOUT_MS);
         if (message.phase === "end") {
           if (activeCommandName==="autoscan" || activeCommandName==="focus") {
-            autoNextAt=Date.now()+AUTO_RESTART_DELAY_MS;
-            if (activeCommandName==="autoscan" && message.status!=="success") autoLoop=false;
+            finishScanRound(message);
             publishFocusQueue();
           }
           pendingControl = null;

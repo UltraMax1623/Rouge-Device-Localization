@@ -43,15 +43,26 @@ function Restore-ManagedDhcp($State) {
     if ($Preview) { Write-Activity "PREVIEW: would restore DHCP/DNS on $InterfaceAlias"; return }
     $netInterface = Get-NetIPInterface -InterfaceAlias $InterfaceAlias -AddressFamily IPv4
     if ($netInterface.Dhcp -ne 'Enabled') {
+        $manual = @(Get-NetIPAddress -InterfaceIndex $netInterface.InterfaceIndex -AddressFamily IPv4 |
+            Where-Object { $_.PrefixOrigin -eq 'Manual' })
+        $gateways = @(Get-NetRoute -InterfaceIndex $netInterface.InterfaceIndex -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)
+        if ($manual.Count -ne 1 -or $manual[0].IPAddress -ne $State.Address -or
+            $manual[0].PrefixLength -ne $State.PrefixLength -or $gateways.Count -ne 1 -or
+            $gateways[0].NextHop -ne $State.Gateway) {
+            $State.Managed = $false
+            $State | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $statePath
+            Write-Activity 'Adapter settings differ from the saved static address; retained the current configuration.'
+            return
+        }
         Invoke-Netsh -Arguments @('interface','ipv4','set','address',"name=$InterfaceAlias",'source=dhcp')
     }
     $currentDns = @((Get-DnsClientServerAddress -InterfaceAlias $InterfaceAlias -AddressFamily IPv4).ServerAddresses)
-    if ($currentDns.Count -gt 0 -and ($currentDns -join ',') -eq (@($State.Dns) -join ',')) {
+    if ($State.DnsWasAutomatic -eq $true -and $currentDns.Count -gt 0 -and ($currentDns -join ',') -eq (@($State.Dns) -join ',')) {
         Invoke-Netsh -Arguments @('interface','ipv4','set','dnsservers',"name=$InterfaceAlias",'source=dhcp')
     }
     $State.Managed = $false
     $State | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $statePath
-    Write-Activity "Restored automatic IPv4 and DNS on $InterfaceAlias"
+    Write-Activity "Finished restoring managed IPv4 settings on $InterfaceAlias"
 }
 try {
     $state = if (Test-Path $statePath) { Get-Content -Raw $statePath | ConvertFrom-Json } else { $null }
@@ -104,7 +115,9 @@ try {
         throw 'Wi-Fi SSID changed during validation; DHCP retained.'
     }
     # Save ownership before mutation so a failed/interrupted application is recoverable.
-    $state = [pscustomobject]@{ Managed=$true; InterfaceAlias=$InterfaceAlias; Address=$Address;
+    $interfaceKey = 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\' + ([guid]$adapter.InterfaceGuid).ToString('B')
+    $dnsWasAutomatic = [string]::IsNullOrWhiteSpace((Get-ItemProperty -LiteralPath $interfaceKey).NameServer)
+    $state = [pscustomobject]@{ Managed=$true; InterfaceAlias=$InterfaceAlias; Address=$Address; DnsWasAutomatic=$dnsWasAutomatic;
         PreviousAddress=$ip.IPAddress; PrefixLength=$ip.PrefixLength; Gateway=$gateway;
         Dns=$dns; Profile=$ssid; SavedAt=(Get-Date -Format o) }
     $state | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $statePath
@@ -115,7 +128,10 @@ try {
         }) -join '.'
         Invoke-Netsh -Arguments @('interface','ipv4','set','address',"name=$InterfaceAlias",'source=static',
             "address=$Address","mask=$mask","gateway=$gateway",'store=persistent')
-        Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ServerAddresses $dns
+        if ($dnsWasAutomatic) {
+            Get-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4 |
+                Set-DnsClientServerAddress -ServerAddresses $dns
+        }
         $preferred = $false
         for ($attempt = 0; $attempt -lt 10; $attempt++) {
             Start-Sleep -Milliseconds 500

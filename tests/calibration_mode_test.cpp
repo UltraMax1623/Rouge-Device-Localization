@@ -149,7 +149,7 @@ int main() {
   const unsigned waitingBroadcasts = mesh.broadcasts;
   for (unsigned i = 0; i < 600; ++i) { ticks += 1001; mode.update(); }
   assert(!timeSlicing.running && mesh.broadcasts == waitingBroadcasts); // Silent ten-minute placement wait.
-  for (unsigned point = 1; point <= 5; ++point) {
+  for (unsigned point = 1; point <= 3; ++point) {
     startCapture(mode);
     assert(!mode.backendSafe());
     timeSlicing.activePhase = TimeSlicingController::Phase::COLLECTING;
@@ -158,8 +158,10 @@ int main() {
     completeCapture(point); mode.update();
     assert(A == -60 && n == 2); // Fits remain provisional.
   }
-  mode.command("save"); assert(A == -60); // Validation required.
-  startCapture(mode); completeCapture(2.5); mode.update();
+  JsonDocument review; mode.snapshot(review, false);
+  assert(review["canSave"].as<bool>() && !review["canNext"].as<bool>());
+  assert(review["readings"].size() == 3);
+  assert(!mode.webControl("next"));
   testNvsWriteFailure = true;
   assert(!mode.webControl("save")); assert(A == -60 && testNvs.empty());
   testNvsWriteFailure = false;
@@ -202,55 +204,34 @@ int main() {
   completeCapture(1); reboot.update();
   assert(!reboot.active() && std::fabs(A + 50) < 1e-9);
 
-  // Replay the supplied field data: a low-noise but inconsistent 5 m point
-  // must block saving, and can be replaced without repeating 1..4 m.
+  // A low-noise but inconsistent 3 m reading must block saving.
+  // Remeasuring it must preserve the readings at 1 and 2 m.
   CalibrationMode observed;
   observed.begin(); A = -60; n = 2;
   observed.topologyChanged(); observed.update(); acknowledge(observed);
   assert(observed.start(2));
   ticks += 7001; observed.update(); acknowledge(observed); observed.update();
-  const double fieldForward[] = {-59.69,-62.97,-68.91,-73.61,-83.42};
-  const double fieldReverse[] = {-59.41,-63.30,-71.12,-71.76,-82.50};
   const auto savedBeforeField = testNvs;
-  for (unsigned i = 0; i < 5; ++i) {
-    startCapture(observed); completeCapture(i + 1);
-    roundReports["1"]["FilteredRSSI"]["2"] = fieldForward[i];
-    roundReports["2"]["FilteredRSSI"]["1"] = fieldReverse[i];
+  for (unsigned distance = 1; distance <= 3; ++distance) {
+    startCapture(observed); completeCapture(distance);
+    if (distance == 3) roundReports["2"]["FilteredRSSI"]["1"] = -85;
     observed.update();
   }
   JsonDocument rejectedFit; observed.snapshot(rejectedFit, false);
   assert(!rejectedFit["canSave"].as<bool>() && rejectedFit["canReview"].as<bool>());
   observed.command("save"); assert(A == -60 && n == 2 && testNvs == savedBeforeField);
-  observed.command("remeasure 6"); // Invalid input cannot start capture.
-  assert(!timeSlicing.running);
-  observed.command("remeasure 5"); Serial.output.clear();
-  startCapture(observed); completeCapture(5);
-  roundReports["1"]["FilteredRSSI"]["2"] = -75.1;
-  roundReports["2"]["FilteredRSSI"]["1"] = -75.1;
-  observed.update();
-  JsonDocument validationPrompt; observed.snapshot(validationPrompt, false);
-  assert(validationPrompt["distanceMeters"].as<double>() == 2.5 && validationPrompt["canNext"].as<bool>());
-  observed.command("save"); assert(A == -60 && n == 2 && testNvs == savedBeforeField);
-  observed.command("cancel"); assert(!observed.active() && testNvs == savedBeforeField);
-
-  // A clean training fit is still rejected when held-out validation gets
-  // worse than the current model, even though it meets the old 30% gate.
-  CalibrationMode regression;
-  regression.begin(); A = -60; n = 2;
-  regression.topologyChanged(); regression.update(); acknowledge(regression);
-  assert(regression.start(2));
-  ticks += 7001; regression.update(); acknowledge(regression); regression.update();
-  for (unsigned i = 1; i <= 5; ++i) {
-    startCapture(regression); completeCapture(i, -58, 2); regression.update();
-  }
-  startCapture(regression); completeCapture(2.5, -60, 2); regression.update();
-  JsonDocument rejectedValidation; regression.snapshot(rejectedValidation, false);
-  assert(!rejectedValidation["canSave"].as<bool>());
-  regression.command("save"); assert(A == -60 && n == 2 && testNvs == savedBeforeField);
-  assert(regression.webControl("retry"));
-  JsonDocument retried; regression.snapshot(retried, false);
+  assert(!observed.webControl("remeasure 4") && !observed.webControl("remeasure 5"));
+  observed.command("remeasure 4");
+  assert(!observed.webControl("next")); // Still in review.
+  assert(observed.webControl("remeasure 3"));
+  startCapture(observed); completeCapture(3); observed.update();
+  JsonDocument acceptedFit; observed.snapshot(acceptedFit, false);
+  assert(acceptedFit["canSave"].as<bool>() && !acceptedFit["canNext"].as<bool>());
+  assert(testNvs == savedBeforeField); // Review does not write settings.
+  assert(observed.webControl("retry"));
+  JsonDocument retried; observed.snapshot(retried, false);
   assert(retried["canNext"].as<bool>() && retried["readings"][0]["rootRssi"].isNull());
-  assert(regression.webControl("cancel") && strcmp(regression.outcome(), "cancelled") == 0);
+  assert(observed.webControl("cancel") && strcmp(observed.outcome(), "cancelled") == 0);
   A = -50; n = 2; // Restore the persisted model for node synchronization cases.
 
   // A node accepts only root state, acknowledges only after persistence,
@@ -316,5 +297,35 @@ int main() {
   ticks += 180001; node.update(); assert(!node.active());
   singles = mesh.singles;
   ticks += 10000; node.update(); assert(mesh.singles == singles);
+
+  timeSlicing.root = true;
+  mesh.connected = true;
+  CalibrationMode manual;
+  manual.begin();
+  manual.topologyChanged();
+  manual.update();
+  acknowledge(manual);
+  assert(manual.networkSynced());
+  const auto previousModel = testNvs;
+  const auto previousRevision = manual.modelRevision();
+  assert(!manual.saveManualModel(-101, 2));
+  assert(!manual.saveManualModel(-55, NAN));
+  timeSlicing.running = true;
+  assert(!manual.saveManualModel(-55, 2.25));
+  timeSlicing.running = false;
+  testNvsWriteFailure = true;
+  assert(!manual.saveManualModel(-55, 2.25));
+  testNvsWriteFailure = false;
+  assert(testNvs == previousModel && manual.modelRevision() == previousRevision);
+  assert(A == -48 && n == 2.4);
+  assert(manual.saveManualModel(-55, 2.25));
+  assert(A == -55 && n == 2.25 && !manual.networkSynced());
+  manual.update();
+  acknowledge(manual);
+  assert(manual.networkSynced());
+  A = -60; n = 2;
+  CalibrationMode manualReboot;
+  manualReboot.begin();
+  assert(A == -55 && n == 2.25);
   std::puts("Calibration placement, validation, save, cancel, reboot and root-sync lifecycle passed");
 }

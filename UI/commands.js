@@ -54,7 +54,7 @@ function parseControl(body, activeId, command) {
   if (value.commandId !== activeId || !activeId) throw new Error("The command is no longer active.");
   const action = value.action;
   const allowed = action === "cancel" || command === "calibrate" &&
-    (["next", "save", "retry"].includes(action) || /^remeasure [1-5]$/.test(action)) ||
+    (["next", "save", "retry"].includes(action) || /^remeasure [1-3]$/.test(action)) ||
     command === "diagnose" && action === "next";
   if (!allowed) throw new Error("That action is not supported for this command.");
   return action;

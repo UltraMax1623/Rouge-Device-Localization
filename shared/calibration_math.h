@@ -47,35 +47,38 @@ struct Fit {
         std::isfinite(rmse) && rmse <= 4;
   }
 };
-inline Fit fit(const std::array<double, 5> &rssi) {
+constexpr unsigned fitPointCount = 3;
+using DistanceReadings = std::array<double, fitPointCount>;
+
+inline Fit fit(const DistanceReadings &rssi) {
   double sx = 0, sy = 0, sxx = 0, sxy = 0;
   for (unsigned i = 0; i < rssi.size(); ++i) {
     if (!std::isfinite(rssi[i]) || rssi[i] < -127 || rssi[i] > 0) return {};
     const double x = std::log10(double(i + 1));
     sx += x; sy += rssi[i]; sxx += x * x; sxy += x * rssi[i];
   }
-  const double slope = (5 * sxy - sx * sy) / (5 * sxx - sx * sx);
+  const double slope = (fitPointCount * sxy - sx * sy) / (fitPointCount * sxx - sx * sx);
   Fit result;
   result.n = -slope / 10;
-  result.a = (sy - slope * sx) / 5;
+  result.a = (sy - slope * sx) / fitPointCount;
   double error = 0;
   for (unsigned i = 0; i < rssi.size(); ++i) {
     const double residual = rssi[i] - (result.a + slope * std::log10(double(i + 1)));
     error += residual * residual;
   }
-  result.rmse = std::sqrt(error / 5);
+  result.rmse = std::sqrt(error / fitPointCount);
   return result;
 }
 
 struct TrainingCheck {
-  std::array<double, 5> forward{}, reverse{};
-  std::array<bool, 5> recheck{};
+  DistanceReadings forward{}, reverse{};
+  std::array<bool, fitPointCount> recheck{};
   bool passed = true;
 };
 inline TrainingCheck checkTraining(const Fit &model,
-    const std::array<double, 5> &forward, const std::array<double, 5> &reverse) {
+    const DistanceReadings &forward, const DistanceReadings &reverse) {
   TrainingCheck result;
-  for (unsigned i = 0; i < 5; ++i) {
+  for (unsigned i = 0; i < fitPointCount; ++i) {
     const double actual = i + 1;
     result.forward[i] = rssiToDistance(forward[i], model.a, model.n);
     result.reverse[i] = rssiToDistance(reverse[i], model.a, model.n);
@@ -84,32 +87,6 @@ inline TrainingCheck checkTraining(const Fit &model,
         std::fabs(result.reverse[i] - actual) > 0.30 * actual;
     if (result.recheck[i]) result.passed = false;
   }
-  return result;
-}
-
-struct ValidationCheck {
-  double forward = NAN, reverse = NAN, previousForward = NAN, previousReverse = NAN;
-  double mae = NAN, previousMae = NAN;
-  bool withinTolerance = false, noRegression = false;
-  bool passed() const { return withinTolerance && noRegression; }
-};
-inline ValidationCheck checkValidation(const Fit &candidate, double oldA, double oldN,
-                                      double forward, double reverse) {
-  constexpr double actual = 2.5;
-  ValidationCheck result;
-  result.forward = rssiToDistance(forward, candidate.a, candidate.n);
-  result.reverse = rssiToDistance(reverse, candidate.a, candidate.n);
-  result.previousForward = rssiToDistance(forward, oldA, oldN);
-  result.previousReverse = rssiToDistance(reverse, oldA, oldN);
-  result.mae = (std::fabs(result.forward - actual) + std::fabs(result.reverse - actual)) / 2;
-  result.previousMae = (std::fabs(result.previousForward - actual) +
-                        std::fabs(result.previousReverse - actual)) / 2;
-  result.withinTolerance = std::isfinite(result.mae) &&
-      std::fabs(result.forward - actual) <= 0.30 * actual &&
-      std::fabs(result.reverse - actual) <= 0.30 * actual;
-  // A 2 cm allowance avoids rejecting a numerically equivalent model.
-  result.noRegression = std::isfinite(result.previousMae) && std::isfinite(result.mae) &&
-      result.mae <= result.previousMae + 0.02;
   return result;
 }
 

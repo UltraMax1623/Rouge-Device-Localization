@@ -91,5 +91,34 @@ async function connect(url, state = {}) {
   device.socket.send(JSON.stringify(telemetry));
   assert.equal((await ui.next(value=>value.type==="network_status"&&!value.stale)).meshChannel,11);
   console.log("PASS command lifecycles, session controls, and telemetry freshness across reconnection");
+  const mac="112233445566";
+  assert.equal((await fetch(base+"/api/command",{method:"POST",body:"autoscan"})).status,202);
+  for (const [index,mode] of ["autoscan","focus","focus","focus","focus","autoscan","autoscan"].entries()) {
+    device.socket.send(JSON.stringify({...telemetry,modelSynced:true}));
+    const request=await device.next(value=>value.type==="command");
+    assert.equal(request.command,mode);
+    if (mode==="focus") assert.equal(request.params.mac,mac);
+    assert.equal(request.params.roundNumber,undefined);
+    const emit=event=>device.socket.send(JSON.stringify({type:"command_event",command:mode,commandId:request.commandId,sequence:sequence++,...event}));
+    const running=await ui.next(value=>value.currentRound?.id===request.commandId);
+    assert.equal(running.currentRound.number,index+1);
+    if (index) assert.equal(running.previousRound.number,index);
+    if (!index) {
+      emit({phase:"data",kind:"shortlist",candidates:[{mac,channel:6}]});
+      await ui.next(value=>value.kind==="shortlist");
+      const selection=await fetch(base+"/api/command",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({command:"focus",params:{mac,channel:6,scanId:request.commandId}})});
+      assert.equal(selection.status,202);
+    }
+    if (index===2) emit({phase:"data",kind:"target",targetMac:mac,position:{x:1,y:2}});
+    if (index===6) emit({phase:"error",code:"START_ACK_FAILED",message:"Start acknowledgement failed."});
+    emit({phase:"end",status:index===0 || index===2 ? "success" : "failed"});
+    const ended=await ui.next(value=>value.previousRound?.id===request.commandId && !value.currentRound);
+    assert.equal(ended.autoLoop,index!==6);
+    if (index===2) assert.equal(ended.previousRound.results[0].x,1);
+    if (index===4) assert.equal(ended.focusedMac,null);
+    if (index===6) assert.match(ended.pauseReason,/acknowledgement/);
+  }
+  console.log("PASS numbered rounds, focused success resets misses, two misses restore normal scanning, ACK failure pauses");
  }finally{sockets.forEach(socket=>socket.terminate());server.kill();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

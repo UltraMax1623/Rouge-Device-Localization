@@ -10,6 +10,7 @@ if ($env:PORT) {
     }
 }
 $dashboardUrl = "http://127.0.0.1:$port/"
+$rootDashboardUrl = "${dashboardUrl}root"
 function Find-Browser {
     # Resolve the user's HTTP association, including Brave's versioned ProgID.
     $association = Get-ItemProperty -LiteralPath 'Registry::HKEY_CURRENT_USER\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice' -ErrorAction SilentlyContinue
@@ -40,6 +41,8 @@ function Get-DashboardState {
         if ($health.Content.Trim() -ne 'Backend is running.') { return 'other' }
         $page = Invoke-WebRequest -Uri $dashboardUrl -UseBasicParsing -TimeoutSec 2
         if ($page.Content -notmatch '<title>Device Localization Console</title>') { return 'other' }
+        $rootPage = Invoke-WebRequest -Uri $rootDashboardUrl -UseBasicParsing -TimeoutSec 2
+        if ($rootPage.Content -notmatch '<title>Root Control') { return 'other' }
         return 'ready'
     } catch {
         if ($_.Exception.Response) { return 'other' }
@@ -51,7 +54,7 @@ $ownsMutex = $false
 try {
     $node = (Get-Command node.exe -ErrorAction Stop).Source
     $browser = Find-Browser
-    foreach ($required in @('server.js', 'node_modules\ws\package.json', 'node_modules\cytoscape\package.json')) {
+    foreach ($required in @('server.js', 'root.html', 'root-dashboard.js', 'root-control.js', 'node_modules\ws\package.json', 'node_modules\cytoscape\package.json')) {
         if (-not (Test-Path -LiteralPath (Join-Path $uiPath $required))) {
             throw 'Dashboard dependencies are missing. Run npm install in the UI folder first.'
         }
@@ -61,13 +64,14 @@ try {
         Write-Output "Node: $node"
         Write-Output "Browser: $browser"
         Write-Output "URL: $dashboardUrl"
+        Write-Output "Root URL: $rootDashboardUrl"
         exit 0
     }
     $launcherMutex = New-Object System.Threading.Mutex($false, 'Local\RougeDeviceLocalizationDashboardLauncher')
     $ownsMutex = $launcherMutex.WaitOne(0)
     if (-not $ownsMutex) { exit 0 }
     $status = Get-DashboardState
-    if ($status -eq 'other') { throw "Port $port is being used by another application. Close it or set a different PORT." }
+    if ($status -eq 'other') { throw "Port $port is used by another application or an older dashboard server. Free the port and relaunch. The standard root firmware connects to PC port 3000." }
     if ($status -ne 'ready') {
         $logPath = Join-Path $projectPath '.build\launcher'
         New-Item -ItemType Directory -Force -Path $logPath | Out-Null
@@ -86,7 +90,7 @@ try {
     # The visible browser window is explicitly requested; the server stays hidden.
     $windowArgument = '--new-window'
     if ([IO.Path]::GetFileName($browser) -ieq 'firefox.exe') { $windowArgument = '-new-window' }
-    Start-Process -FilePath $browser -ArgumentList @($windowArgument, $dashboardUrl) | Out-Null
+    Start-Process -FilePath $browser -ArgumentList @($windowArgument, $dashboardUrl, $rootDashboardUrl) | Out-Null
 } catch {
     if ($CheckOnly) { Write-Error $_; exit 1 }
     Add-Type -AssemblyName System.Windows.Forms

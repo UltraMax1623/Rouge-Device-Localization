@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Root Control · Nodewise</title>
+  <style>
+    *{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;background:#eef2f3;color:#142c32;font-family:system-ui,sans-serif}
+    header{background:#142c32;color:#fff;padding:20px max(20px,calc((100vw - 1280px)/2));display:flex;align-items:center;justify-content:space-between;gap:20px}
+    header a{color:#cdebe6}main{max-width:1320px;margin:auto;padding:24px 20px}h1{font-size:30px;letter-spacing:-1px;margin:0 0 8px}h2{font-size:18px;margin:0 0 18px}p{line-height:1.6}.muted,small{color:#536772}
+    .grid{display:grid;grid-template-columns:1fr 1fr;gap:20px}.card{background:#fff;border:1px solid #dbe4e7;border-radius:14px;padding:24px;margin-top:20px;min-width:0}
+    label{display:flex;flex-direction:column;gap:7px;font-size:14px;font-weight:600;flex:1;min-width:130px}input,select{font:inherit;border:1px solid #b9cbd0;border-radius:7px;padding:11px;background:#fff;color:#142c32;width:100%}
+    input:focus,select:focus,button:focus-visible{outline:3px solid #72bca9;outline-offset:2px}.row{display:flex;gap:12px;align-items:end;flex-wrap:wrap}.stack{display:grid;gap:14px}
+    button{font:inherit;font-weight:650;background:#cdebe6;color:#142c32;border:0;border-radius:7px;padding:12px 16px;cursor:pointer}button.secondary{background:#e8f0f8}button:disabled{opacity:.5;cursor:wait}
+    .tag{display:inline-block;padding:6px 10px;border-radius:6px;background:#edf3f4;font-size:13px}.summary{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px}.status{margin:16px 0 0;min-height:24px;font-size:14px}.error{color:#a32435}
+    .log-grid{display:grid;gap:16px;margin-top:16px}
+    .log-grid.all-nodes{grid-template-columns:repeat(2,minmax(0,1fr))}
+    .log-panel{min-width:0}
+    .log-panel h3{font-size:14px;margin:0 0 8px}
+    .logs{height:380px;overflow:auto;margin:0;padding:16px;background:#10272e;color:#d0e7e4;border-radius:8px;font:12px/1.7 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+    .all-nodes .logs{height:240px}
+    .check{display:flex;flex-direction:row;align-items:center;flex:none;font-weight:400;min-width:0}.check input{width:auto}.heading{display:flex;justify-content:space-between;align-items:center;gap:15px;flex-wrap:wrap}.heading h2{margin:0}
+    @media(max-width:750px){.grid,.log-grid.all-nodes{grid-template-columns:1fr}.card{padding:18px}.row>button{flex:1}header{padding:16px 20px}.logs{height:320px}}
+  </style>
+</head>
+<body>
+  <header><strong>Nodewise / Root control</strong><a href="/" target="_blank" rel="noopener">Open live workspace ↗</a></header>
+  <main>
+    <h1>Your mesh, within reach.</h1>
+    <p class="muted">Wireless settings and logs. This page runs on your PC and talks directly to the root, even when its backend connection is down.</p>
+    <section class="card">
+      <h2>Connect to root</h2>
+      <form id="connectForm" class="row">
+        <label>Root IP<input id="rootIp" value="10.17.1.1" required inputmode="decimal" autocomplete="off"></label>
+        <label>Mesh Wi-Fi password<input id="rootKey" type="password" value="pavansqaured" required maxlength="64" autocomplete="off"></label>
+        <button id="connectButton">Connect</button><button id="disconnectButton" class="secondary" type="button" disabled>Disconnect</button>
+      </form>
+      <p class="muted">Use the root's mesh AP (BSSID 54:44:33:22:11:01) at 10.17.1.1, or its router IP when the PC is on the same router. Joining another node's AP does not route PC HTTP traffic to the root. Radio measurements and channel changes can interrupt access; it resumes afterward.</p>
+      <div id="rootSummary" class="summary"><span class="tag">Not connected</span></div>
+      <p id="connectionMessage" class="status" role="status" aria-live="polite"></p>
+    </section>
+    <div class="grid">
+      <section class="card">
+        <h2>Backend server</h2>
+        <p class="muted">The PC address the root connects to for your existing dashboard, on port 3000.</p>
+        <form id="serverForm" class="stack">
+          <label>Server IPv4<input id="serverIp" required inputmode="decimal" placeholder="192.168.1.100" autocomplete="off"></label>
+          <button id="saveServer" disabled>Save server IP</button>
+        </form>
+        <p id="serverMessage" class="status" role="status" aria-live="polite"></p>
+      </section>
+      <section class="card">
+        <h2>Router / hotspot Wi-Fi</h2>
+        <p class="muted">Choose a 2.4 GHz network for the root. Mesh credentials stay unchanged.</p>
+        <form id="wifiForm" class="stack">
+          <div class="row"><label>Networks visible to this PC<select id="wifiList"><option value="">Scan, or enter a name below</option></select></label><button id="scanWifi" class="secondary" type="button">Refresh list</button></div>
+          <label>Wi-Fi name (SSID)<input id="wifiSsid" required autocomplete="off"></label>
+          <label>New Wi-Fi password<input id="wifiPassword" type="password" maxlength="64" autocomplete="new-password" placeholder="Leave empty for an open network"></label>
+          <button id="saveWifi" disabled>Save Wi-Fi and reconnect</button>
+        </form>
+        <p id="wifiMessage" class="status" role="status" aria-live="polite">The PC scans its own Wi-Fi list. The root must also be able to reach the selected network.</p>
+      </section>
+    </div>
+    <section class="card">
+      <h2>RSSI calibration model</h2>
+      <p id="modelStatus" class="muted">Connect to the root to load its current A/n values.</p>
+      <form id="modelForm" class="row">
+        <label>A at 1 m (dBm)<input id="modelA" type="number" min="-100" max="-10" step="any" required></label>
+        <label>Path loss exponent (n)<input id="modelN" type="number" min="0.5" max="6" step="any" required></label>
+        <button id="saveModel" disabled>Save A/n</button>
+      </form>
+      <p id="modelMessage" class="status" role="status" aria-live="polite">Manual values are saved on the root and sent to the mesh nodes.</p>
+    </section>
+    <section class="card">
+      <div class="heading"><h2>Node logs</h2><label class="check"><input id="autoScroll" type="checkbox" checked>Auto-scroll</label></div>
+      <p class="muted">Root history is polled continuously while connected. Other nodes send their latest 12 log lines only when requested. Logs are bounded in RAM and clear on reboot. Times are each node's uptime.</p>
+      <div class="row">
+        <label>Log source<select id="logSource"><option value="root">Root · live</option><option value="all">All nodes</option><option value="node">Select node</option></select></label>
+        <label id="nodeLabel" hidden>Node<select id="nodeSelect"></select></label>
+        <button id="fetchLogs" disabled>Refresh logs</button>
+        <button id="clearLogs" type="button" class="secondary">Clear view</button>
+        <button id="downloadLogs" type="button" class="secondary">Download logs</button>
+      </div>
+      <div id="nodeResults" class="summary"></div>
+      <p id="logMessage" class="status" role="status" aria-live="polite"></p>
+      <div id="logOutput" class="log-grid">
+        <pre class="logs" tabindex="0" aria-label="Root log messages">Connect to the root to view logs.</pre>
+      </div>
+    </section>
+  </main>
+  <script src="/assets/root-dashboard.js"></script>
+</body>
+</html>

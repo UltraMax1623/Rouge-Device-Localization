@@ -8,7 +8,10 @@
 bool connectionDebugAllowed();
 inline void connectionTrace(const char *line) {
 #if CONNECTION_DEBUG
-  if (connectionDebugAllowed()) Serial.printf("[%lu ms] %s\n", millis(), line);
+  if (connectionDebugAllowed()) {
+    NodeLogHistory::history.append(millis(), line);
+    Serial.printf("[%lu ms] %s\n", millis(), line);
+  }
 #endif
 }
 

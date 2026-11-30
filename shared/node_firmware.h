@@ -64,8 +64,8 @@ void connectionWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info)
   }
 }
 #endif
-const char *ROUTER_SSID = "Pavan";
-const char *ROUTER_PASSWORD = "12345678";
+String ROUTER_SSID = "Shan676-2.4G";
+String ROUTER_PASSWORD = "shangoudar1970";
 
 const char *BACKEND_HOST = "10.131.226.100"; // Used until a serverIP command saves another address.
 const uint16_t BACKEND_PORT = 3000;
@@ -108,31 +108,32 @@ void loadBackendHost()
   else deviceLog("[WS] No saved server IP; using firmware default");
 }
 
-void setBackendHost(const String &host)
+bool setBackendHost(const String &host)
 {
   if (!validBackendHost(host))
   {
     deviceLog("[ERROR] Use: serverIP <valid IPv4 address>, for example serverIP 10.31.252.100");
-    return;
+    return false;
   }
   Preferences prefs;
   if (!prefs.begin("backend", false))
   {
     deviceLog("[ERROR] Could not open server IP storage; address unchanged");
-    return;
+    return false;
   }
   const size_t saved = prefs.putString("host", host);
   prefs.end();
   if (!saved)
   {
     deviceLog("[ERROR] Could not save server IP; address unchanged");
-    return;
+    return false;
   }
   backendHost = host;
   Serial.printf("IP: %s\n", backendHost.c_str());
   webSocket.disconnect();
   beginBackendConnection();
   deviceLogf("[WS] Server IP saved: %s (persists after reboot)", backendHost.c_str());
+  return true;
 }
 
 String uiNodeState[16];
@@ -150,6 +151,7 @@ String webSnapshot;
 bool webCancelled = false;
 Coordinates::Result lastNodeCoordinates;
 bool lastLayoutMeasured = false;
+float layoutDistances[TEST_BOARD_COUNT][TEST_BOARD_COUNT] = {};
 uint32_t lastCoordinateRound = 0;
 uint32_t layoutRevision = 0;
 uint32_t layoutBootId = 0;
@@ -421,6 +423,7 @@ uint8_t &true_channel = timeSlicing.discoveredChannel;
 CalibrationMode calibrationMode;
 #include "mesh_channel_migration.h"
 MeshChannelMigration channelMigration;
+#include "mesh_logs.h"
 
 constexpr uint32_t IDENTIFY_BLINK_MS = 2000;
 uint32_t identifyBlinkId = 0, identifyBlinkStarted = 0;
@@ -467,23 +470,23 @@ void printConnectionStatus()
       !meshStarted ? "mesh stopped" : !router ? "not associated with hotspot" :
       WiFi.localIP() == IPAddress(0,0,0,0) ? "waiting for DHCP" :
       WiFi.channel() != meshChannel ? "radio/mesh channel mismatch" : "backend enabled";
-  Serial.printf("[%lu ms] [NET] %s; mesh=%u router=%u radio=%u peers=%u/%u A/n_synced=%u migration=%s failures=%u retry_in=%lu ms\n",
+  deviceLogf("[%lu ms] [NET] %s; mesh=%u router=%u radio=%u peers=%u/%u A/n_synced=%u migration=%s failures=%u retry_in=%lu ms\n",
       millis(), gate, meshChannel, channelMigration.routerChannel(), WiFi.channel(),
       unsigned(meshStarted ? mesh.getNodeList().size() : 0), TEST_BOARD_COUNT - 1,
       calibrationMode.networkSynced(), channelMigration.debugPhase(),
       channelMigration.debugFailures(), channelMigration.debugRetryMs());
-  Serial.printf("[NET] wifi_status=%d SSID='%s' BSSID=%s IP=%s mask=%s gateway=%s RSSI=%d disconnects=%lu last_reason=%u\n",
+  deviceLogf("[NET] wifi_status=%d SSID='%s' BSSID=%s IP=%s mask=%s gateway=%s RSSI=%d disconnects=%lu last_reason=%u\n",
       status, WiFi.SSID().c_str(), WiFi.BSSIDstr().c_str(), WiFi.localIP().toString().c_str(),
       WiFi.subnetMask().toString().c_str(), WiFi.gatewayIP().toString().c_str(),
       router ? WiFi.RSSI() : 0, uint32_t(wifiDisconnectCount), lastWifiDisconnectReason);
-  Serial.printf("[NET] server=%s:%u WS=%s pending_delivery=%u free_heap=%u\n",
+  deviceLogf("[NET] server=%s:%u WS=%s pending_delivery=%u free_heap=%u\n",
       backendHost.c_str(), BACKEND_PORT, webSocket.isConnected() ? "connected" : "disconnected",
       commandEvents.available(), ESP.getFreeHeap());
   IPAddress server;
   if (router && server.fromString(backendHost) && WiFi.subnetMask() != IPAddress(0,0,0,0) &&
       (uint32_t(server) & uint32_t(WiFi.subnetMask())) !=
       (uint32_t(WiFi.localIP()) & uint32_t(WiFi.subnetMask())))
-    Serial.println("[NET] Server IP is outside the hotspot subnet; check PC IPv4 and serverIP (a routed network can be valid).");
+    deviceLog("[NET] Server IP is outside the hotspot subnet; check PC IPv4 and serverIP (a routed network can be valid).");
 #endif
 }
 
@@ -722,6 +725,9 @@ void finishWebConf(TimeSlicingController::Phase phase)
   }
   complete = complete && coordinates.valid;
   if (complete && !webCancelled) {
+    for (uint8_t i=0; i<TEST_BOARD_COUNT; ++i)
+      for (uint8_t j=0; j<TEST_BOARD_COUNT; ++j)
+        if (i!=j) layoutDistances[i][j]=roundDistanceReports[configuredMac(i+1)][configuredMac(j+1)].as<float>();
     lastNodeCoordinates=coordinates; lastCoordinateRound=timeSlicing.roundId(); lastLayoutMeasured=false;
     ++layoutRevision;
     uiLayoutPending = true;
@@ -745,6 +751,7 @@ void finishWebConf(TimeSlicingController::Phase phase)
   activeCommandId = "";
 }
 #include "web_commands.h"
+#include "root_http.h"
 #endif
 
 bool handleConfigMode(JsonDocument &doc, uint32_t from)
@@ -865,6 +872,8 @@ bool node_mssg_parser(const String &message, uint32_t from)
 
   const char *mode = doc["Mode"] | "";
   const char *action = doc["Action"] | "";
+
+  if (strcmp(mode, "logs") == 0) return MeshLogs::handle(doc, from);
 
   if (strcmp(mode, "an") == 0)
     return calibrationMode.handle(doc, from);
@@ -1258,6 +1267,8 @@ void recoverUnavailableMesh()
 void setup()
 {
   Serial.begin(115200);
+  MeshLogs::bootId = esp_random();
+  if (!MeshLogs::bootId) MeshLogs::bootId = 1;
   FW_LOG("[BOOT] %s board %02u, mesh boot channel %u", ROOT_FIRMWARE ? "Root" : "Normal",
          unsigned(BOARD_NUMBER), unsigned(meshChannel));
 #if ROOT_FIRMWARE && CONNECTION_DEBUG
@@ -1269,6 +1280,7 @@ void setup()
 #endif
   beginModeIndicator();
 #if ROOT_FIRMWARE
+  RootHttp::loadWifi();
   // Register custom MACs before a Wi-Fi scan initializes the driver.
   if (configureSelfMacs()) channelMigration.discoverAtBoot();
 #endif
@@ -1323,7 +1335,9 @@ void loop()
   }
   runTimeSlicing();
 
+  MeshLogs::service();
 #if ROOT_FIRMWARE
+  RootHttp::service();
   static uint32_t lastModelRevision = calibrationMode.modelRevision();
   if(lastModelRevision != calibrationMode.modelRevision()) {
     lastModelRevision = calibrationMode.modelRevision();

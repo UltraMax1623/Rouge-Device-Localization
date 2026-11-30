@@ -51,6 +51,12 @@ void networkSnapshot(JsonDocument &doc) {
     if(lastNodeCoordinates.points[board-1].valid) {
       node["x"]=lastNodeCoordinates.points[board-1].x;
       node["y"]=lastNodeCoordinates.points[board-1].y;
+      if (lastNodeCoordinates.valid && !lastLayoutMeasured) {
+        // Index by target board minus one, preserving both directions of each link.
+        JsonArray ranges=node["rangesMeters"].to<JsonArray>();
+        for (unsigned target=0; target<TEST_BOARD_COUNT; ++target)
+          ranges.add(layoutDistances[board-1][target]);
+      }
     }
   }
 }
@@ -202,8 +208,7 @@ void dispatchWebCommand(const String &id,const String &name,JsonDocument &params
     if (!beginWebLifecycle(id)) return;
     if (autoDiscovering) { autoShortlist.clear(); autoScanId=id; }
     if (!startNextAutoRound()) {
-      rejectCommand(id,"START_FAILED","Auto Scan requires four configured receivers and valid channels.");
-      endWebCommand("failed");
+      endWebCommand("failed","Auto Scan requires four configured receivers and valid channels.");
     }
     return;
   }
@@ -252,6 +257,7 @@ void processWebControl() {
     if(webCommandRunning) {
       if(activeCommandName=="calibrate" || activeCommandName=="diagnose")
         lastAccepted=calibrationMode.webControl(action);
+      else if(action=="cancel" && activeCommandName=="identify") lastAccepted=true;
       else if(action=="cancel") lastAccepted=timeSlicing.requestCancellation();
     }
     if(lastAccepted && action=="cancel")webCancelled=true;
@@ -349,15 +355,21 @@ void finishWebSniff() {
     }
     if (validWindows) modelPoint = {modelPoint.x / validWindows, modelPoint.y / validWindows, true};
   }
-  Coordinates::Target targetPosition;
+  const auto baseline = Coordinates::locateTarget(lastNodeCoordinates,ranges,TEST_BOARD_COUNT);
+  auto targetPosition = baseline;
   if (modelPoint.valid) {
+    targetPosition = {};
     targetPosition.point = modelPoint;
     targetPosition.anchors = 4;
-  } else targetPosition = Coordinates::locateTarget(lastNodeCoordinates,ranges,TEST_BOARD_COUNT);
+  }
   JsonDocument data;commandEnvelope(data,activeCommandId,"data");data["kind"]="target";
   data["targetMac"]=target;data["layoutRoundId"]=lastCoordinateRound;
   data["layoutBootId"]=layoutBootId;data["layoutRevision"]=layoutRevision;
   data["anchors"]=targetPosition.anchors;data["ambiguous"]=targetPosition.ambiguous;
+  if (modelPoint.valid && baseline.point.valid) {
+    data["rangePosition"]["x"] = baseline.point.x;
+    data["rangePosition"]["y"] = baseline.point.y;
+  }
   if(targetPosition.point.valid) {
     data["position"]["x"]=targetPosition.point.x;data["position"]["y"]=targetPosition.point.y;
     data["position"]["status"]="estimated";
@@ -449,8 +461,8 @@ void finishAutoBatch() {
       if (std::isfinite(metres) && metres>0) { ranges[board-1]=metres; ++receivers; }
     }
     const auto modelPoint = weightedGridPosition(rssi, side);
-    const auto point = modelPoint.valid ? modelPoint :
-        Coordinates::locateTarget(lastNodeCoordinates,ranges,TEST_BOARD_COUNT).point;
+    const auto baseline = Coordinates::locateTarget(lastNodeCoordinates,ranges,TEST_BOARD_COUNT);
+    const auto point = modelPoint.valid ? modelPoint : baseline.point;
     const auto &mac=autoBatch[i].mac;
     char address[18];
     snprintf(address,sizeof(address),"%02X:%02X:%02X:%02X:%02X:%02X",mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
@@ -460,7 +472,13 @@ void finishAutoBatch() {
       row["x"]=point.x;
       row["y"]=point.y;
       row["status"]=modelPoint.valid ? "Weighted grid" : "Estimated";
-      if (modelPoint.valid) row["method"]="weighted-grid";
+      if (modelPoint.valid) {
+        row["method"]="weighted-grid";
+        if (baseline.point.valid) {
+          row["rangePosition"]["x"] = baseline.point.x;
+          row["rangePosition"]["y"] = baseline.point.y;
+        }
+      }
     } else row["status"]=!lastNodeCoordinates.valid ? "Configure nodes first" :
         receivers<3 ? "Insufficient samples" : "Position unavailable";
   }
@@ -577,7 +595,10 @@ void updateWebCommand() {
   if(!webCommandRunning)return;
   if (activeCommandName=="identify") {
     const uint32_t now=millis();
-    if (identifyAcknowledged || (identifyBoardNumber==1 && !boardIdentificationBlinking())) {
+    if (webCancelled) {
+      if (identifyBoardNumber==1) identifyBlinkId=0;
+      endWebCommand("cancelled","Identification cancelled.");
+    } else if (identifyAcknowledged || (identifyBoardNumber==1 && !boardIdentificationBlinking())) {
       char message[48];
       snprintf(message,sizeof(message),"Board %02u blinked for 2 seconds.",identifyBoardNumber);
       endWebCommand("success",message);

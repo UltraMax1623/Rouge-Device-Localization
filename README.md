@@ -32,6 +32,132 @@ Run `npm ci --prefix UI`, then `npm start --prefix UI`. Open
 `tools/Start Dashboard.cmd` after installing dependencies. If the PC IP
 changes, set the new address on the root with `serverIP <IPv4>`.
 
+## Wireless settings and logs
+
+`tools/Start Dashboard.cmd` now opens two PC-hosted pages: the existing
+workspace at `http://127.0.0.1:3000/` and root control at
+`http://127.0.0.1:3000/root`. Stop an older running backend before relaunching.
+All HTML, Wi-Fi enumeration, log presentation and downloads run on the PC.
+The root serves only a small authenticated HTTP JSON API on port 80.
+
+Upload the updated sketches to the root and normal nodes once, keeping each
+normal node's BOARD_NUMBER unique. **Root only:** select **Partition Scheme →
+Huge APP (3MB No OTA/1MB SPIFFS)** for a 3,145,728-byte app partition on a
+4 MB ESP32. It has no second app slot for OTA. **Normal nodes keep the default
+partition**, with a 1,310,720-byte app capacity on the tested ESP32 board.
+The root no longer fits the default app partition. Changing partition layouts
+can invalidate old filesystem contents; this feature stores no HTML in SPIFFS.
+Network settings persist in NVS.
+
+Build both sketches without flashing them:
+
+```powershell
+.\tools\build-firmware.ps1 -ArduinoCli 'D:\App_files\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe'
+# Optionally: -Role root / -Role normal, or -Board esp32:esp32:esp32s3.
+```
+
+The helper applies Huge APP to root and default partitions to normal nodes.
+Compiler RAM percentages cover static globals; runtime heap is additional.
+
+Verified full builds on 2026-11-23 with ESP32 Arduino core 3.3.12 and the
+`esp32:esp32:esp32` board target:
+
+| Firmware | App partition | Flash used | Static RAM used |
+| --- | --- | --- | --- |
+| Root (four-board setup) | Huge APP, 3,145,728 bytes | 1,350,655 bytes (42.94%) | 73,776 / 327,680 bytes (22.51%) |
+| Normal node | Default, 1,310,720 bytes | 1,079,051 bytes (82.33%) | 63,904 / 327,680 bytes (19.50%) |
+
+Both linked builds, dashboard HTTP/WebSocket tests, host log-buffer/mesh
+protocol/calibration tests, and desktop/mobile browser checks passed.
+These checks use mock peers and do not replace testing on the physical mesh;
+no board was flashed as part of this change.
+
+### Connecting
+
+Connect the PC directly to the root's `MeshNetwork` AP, BSSID
+`54:44:33:22:11:01`. In the root-control page, enter **10.17.1.1** and the
+existing mesh Wi-Fi password, then click **Connect**. Alternatively, keep
+the PC on the router/hotspot and enter the root's router-assigned station IP.
+Management works even when the root's backend WebSocket is disconnected.
+
+Installed painlessMesh 1.5.7 derives each AP IP from its node ID. The root's
+fixed MAC gives node ID `0x33221101` and AP address `10.17.1.1`, stable across
+reboots and mesh restarts without overriding `softAPConfig()`. The router
+DHCP address is separate and may change.
+
+All nodes advertise the same mesh SSID. Joining an arbitrary node's AP does
+not route ordinary PC HTTP traffic to root: painlessMesh routes its own
+messages, not general IP traffic. Check that the PC's Wi-Fi gateway is
+10.17.1.1. If another AP is selected, use BSSID-specific connection support,
+temporarily connect with the other nodes powered off, or use root's router
+IP. A PC with one Wi-Fi adapter may leave the router when joining the mesh.
+Rejoin the router to use the backend through its router-side PC address.
+
+### What each control actually does
+
+| Control | Action |
+| --- | --- |
+| Connect | PC proxy authenticates to root HTTP using the mesh password. The key stays in PC-server memory until disconnect/restart. |
+| Save server IP | Root validates IPv4, writes the existing `backend/host` NVS setting and reconnects its WebSocket to that PC address on port 3000. UART `serverIP` uses the same setting. |
+| Refresh Wi-Fi list | PC runs `netsh wlan show networks mode=bssid` and lists candidates on channels 1..13. It does not scan/switch the root radio. |
+| Save Wi-Fi and reconnect | Root atomically saves router SSID/password in NVS, acknowledges HTTP, then reconnects its station. Existing channel discovery and coordinated mesh migration find the new hotspot's channel. Mesh credentials and AP identity stay unchanged. |
+| Root | Firmware buffers root logs continuously; PC polls new entries every second while connected, even while another source is displayed. |
+| All nodes + Fetch logs | Root sends an on-demand painlessMesh request to every normal node. The page combines their recent replies with root history and shows received/waiting/unavailable per node. |
+| Select node + Fetch logs | Only the selected normal node is requested. Root checks the reply's request ID, board and known peer identity. |
+| Clear view | Clears the PC display, leaving firmware history and settings intact. |
+| Download logs | Browser downloads the currently filtered log view as text. |
+| Disconnect | Stops polling and removes the API key from the PC-server session; does not disconnect root Wi-Fi. |
+
+Wi-Fi list visibility is the PC's, not the root's. Windows Wi-Fi/Location
+permissions and localized netsh output can affect enumeration; manual SSID
+entry is always available, including hidden networks. The selected router
+must be 2.4 GHz and reachable from the root. The mesh itself is rejected as
+an external router. Router passwords can be empty for open Wi-Fi, 8..63 bytes
+for a passphrase or 64 hex digits for a WPA key; SSIDs must be 1..32 bytes.
+Saved router passwords are never returned. Save success confirms storage,
+not association: check the Wi-Fi/backend badges. Wrong router credentials
+can be corrected through the unchanged root mesh AP.
+
+Each board retains **48 lines**, truncated to 159 characters. Normal-node
+fetches return the **latest 12 lines**, not an ongoing stream. PC history is
+bounded to 2,000 records and deduplicated by board, boot ID and sequence.
+Timestamps are per-node uptime; firmware history clears on reboot and older
+lines are overwritten. Shared application/connection logs are captured;
+ROM bootloader and third-party direct UART output are not captured.
+
+Settings changes and new node fetches return busy while measurement,
+calibration, migration or another log fetch is active. Node transmission
+pauses during busy radio phases. Fetches retry for up to 20 seconds, then
+show unavailable nodes. Measurements stop the mesh AP; channel changes may
+also disconnect the PC. Root polling automatically retries after access
+returns. Settings writes are not automatically replayed after an uncertain
+connection failure; check saved settings before retrying.
+
+### HTTP request path
+
+```text
+PC browser: localhost:3000/root
+  -> local PC proxy: /api/root/*
+  -> root JSON HTTP API: port 80, X-Root-Key = mesh password
+  -> selected normal nodes: on-demand painlessMesh log requests
+```
+
+This direct management path does not depend on the saved `serverIP` or the
+existing dashboard WebSocket. The PC proxy avoids browser CORS issues. Both
+PC pages retain the backend's local-operator access restriction. Management
+uses HTTP on the trusted Wi-Fi network, not HTTPS.
+
+| Root endpoint | Purpose/body |
+| --- | --- |
+| GET `/api/status` | Network summary, public settings and configured nodes. |
+| POST `/api/settings` | `{"serverIP":"192.168.1.100"}` **or** `{"wifiSsid":"Example","wifiPassword":"example-pass"}` as separate transactions. |
+| GET `/api/logs?after=0` | Up to 12 entries, oldest/latest/next cursor and boot ID. Reset cursor when boot changes. |
+| POST `/api/node-logs` | `{"board":0}` requests all normal nodes; `{"board":3}` requests one. Returns request ID. |
+| GET `/api/node-logs` | Results and per-node status for the current request. |
+
+The root handles one bounded HTTP request at a time with small nonblocking
+reads/writes, and closes its listener during timing-critical radio phases.
+
 The Data Collection tab shows three sample windows and RSSI estimates.
 Switch to `codex/data-collection` for live capture, CSV export, and training.
 Keep the complete `data/` directory in a separate backup.
@@ -69,7 +195,7 @@ Three boards take 12 seconds of measurement, plus control/reconnection time.
 4. Every board stops the mesh and listens for the target on that one channel
    for **20 seconds**, then reconnects and sends averaged RSSI, sample count,
    model parameters, and estimated distance to the root.
-5. Steps 3�4 repeat until **three fixed-channel capture cycles** finish,
+5. Steps 3–4 repeat until **three fixed-channel capture cycles** finish,
    using the detected channel for each cycle. Boards reconnect/report between
    cycles. Input stays locked throughout the sequence. The root prints cycle
    numbers and report counts, then one **average-distance table per board**.

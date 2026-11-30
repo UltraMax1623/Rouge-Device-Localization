@@ -10,6 +10,15 @@ class MeshChannelMigration {
 
   bool busy() const { return phase_ != Phase::Idle || scanning_; }
   uint8_t routerChannel() const { return routerChannel_; }
+#if ROOT_FIRMWARE
+  void routerSettingsChanged() {
+    routerChannel_ = 0; failedChannel_ = 0; failureCount_ = 0;
+    bridgeConfigured_ = false; retryAfterMs_ = 0;
+    // Let the existing scan/migration state machine find the new hotspot;
+    // keep the AP and its management address available on the old channel.
+    lastScanMs_ = millis() - 60000;
+  }
+#endif
   const char *debugPhase() const {
     if (scanning_) return "scanning";
     switch (phase_) {
@@ -170,7 +179,7 @@ class MeshChannelMigration {
         if (WiFi.scanNetworks(true) == WIFI_SCAN_RUNNING) {
           scanning_ = true;
           scanStartedMs_ = now;
-          deviceLogf("[CHANNEL] Scanning for %s router channel", ROUTER_SSID);
+          deviceLogf("[CHANNEL] Scanning for %s router channel", ROUTER_SSID.c_str());
         } else {
           const int result = WiFi.scanComplete();
           if (result >= 0) acceptScan(result);
@@ -408,8 +417,8 @@ class MeshChannelMigration {
       if (found != routerChannel_) { failedChannel_ = 0; failureCount_ = 0; }
       routerChannel_ = found;
       deviceLogf("[CHANNEL] %s detected on channel %u; mesh channel %u",
-                 ROUTER_SSID, routerChannel_, meshChannel);
-    } else deviceLogf("[CHANNEL] %s not found; staying on current mesh channel", ROUTER_SSID);
+                 ROUTER_SSID.c_str(), routerChannel_, meshChannel);
+    } else deviceLogf("[CHANNEL] %s not found; staying on current mesh channel", ROUTER_SSID.c_str());
   }
 #endif
 };

@@ -15,6 +15,8 @@
   let autoLoop=false;
   let focusedMac=null;
   let resumingAutoScan=false;
+  let batchCommandId=null;
+  let latestRounds=null;
   let batchResults=[];
   let shortlist=null;
   let activeTarget=null;
@@ -28,6 +30,7 @@
     byId("sniffForm").hidden = auto;
     byId("autoControls").hidden = !auto;
     byId("autoScanShortlist").hidden = !auto;
+    byId("scanRounds").hidden = !auto || !(latestRounds?.currentRound || latestRounds?.previousRound);
   }
   function showShortlist(data) {
     if (shortlist?.commandId!==data.commandId) dismissedCandidates.clear();
@@ -39,7 +42,7 @@
   function renderShortlist() {
     if (!shortlist) return;
     const panel=byId("autoScanShortlist");
-    panel.replaceChildren(element("h2","Discovered devices"));
+    panel.replaceChildren(element("h2",shortlist.roundNumber ? `Round ${shortlist.roundNumber} · Discovered devices` : "Discovered devices"));
     if(shortlist.truncated) panel.append(element("p","Showing a limited set of sightings.","muted"));
     const candidates=shortlist.candidates.filter(candidate=>!dismissedCandidates.has(candidate.mac));
     const list=element("ul",undefined,"candidate-list");
@@ -47,7 +50,7 @@
       const row=element("li",undefined,"candidate-row");
       const info=element("div",undefined,"candidate-info");
       info.append(element("strong",candidate.mac),element("span",`Channel ${candidate.channel} · ${candidate.count} packets`,"muted"));
-      const estimate=batchResults.find(item=>sameMac(item.mac,candidate.mac));
+      const estimate=batchCommandId===shortlist.commandId && batchResults.find(item=>sameMac(item.mac,candidate.mac));
       if (estimate) {
         const method=estimate.method==="weighted-grid" ? "Weighted grid" : "Estimate";
         info.append(element("span",Number.isFinite(estimate.x) ? `${method} (${estimate.x.toFixed(2)}, ${estimate.y.toFixed(2)}) m` : estimate.status,"muted"));
@@ -128,7 +131,8 @@
     operationMode.disabled = locked || sending;
     byId("commandAvailability").textContent=!online ? "Root unavailable. Commands will be available after reconnection." : locked ? `${labels[activeName] || activeName} is active. New commands are locked.` : "Ready for one command at a time.";
     byId("stopAutoScanButton").disabled=!(autoLoop || locked && ["autoscan","focus"].includes(activeName))||controlPending;
-    byId("autoScanButton").hidden=Boolean(focusedMac);
+    byId("autoScanButton").hidden=autoLoop;
+    byId("autoScanButton").textContent=latestRounds?.pauseReason ? "Restart Auto Scan" : "Auto Scan";
     const resume=byId("resumeAutoScanButton");
     resume.hidden=!focusedMac;
     resume.disabled=!backendConnected || resumingAutoScan;
@@ -140,6 +144,7 @@
     byId("saveButton").disabled=!usable||!session?.canSave;
     byId("retryButton").disabled=!usable||!session?.canReview;
     byId("remeasureButton").disabled=!usable||!session?.canReview;
+    byId("remeasureDistance").disabled=byId("remeasureButton").disabled;
     byId("cancelButton").disabled=!locked||controlPending||session?.state==="saving";
     byId("sessionHint").textContent=controlPending ? "Action sent; waiting for the root. It may be temporarily capturing traffic." : session?.message || "Placement and review actions appear during a session.";
   }
@@ -279,22 +284,27 @@
     window.dispatchEvent(new CustomEvent("console-message",{detail:data}));
     if(data.type==="network_status"){network(data);return;}
     if(data.type==="focus_queue"){
-      const previous=queuedFocus;
-      const wasFocused=focusedMac;
+      if (!latestRounds && (data.autoLoop || data.previousRound)) operationMode.value="auto";
+      latestRounds=data;
       queuedFocus=data.selection;
       autoLoop=data.autoLoop;
       focusedMac=data.focusedMac ?? null;
-      if (wasFocused && !focusedMac && autoLoop) {
-        activeTarget=null;
-        displayedTarget=null;
-        window.nodeMap?.clearFocus?.();
-        byId("autoScanStatus").textContent=locked && activeName==="focus"
-          ? "Auto Scan will resume after this capture."
-          : "Resuming Auto Scan when the mesh is ready.";
+      for (const [id,round,label] of [["currentScanRound",data.currentRound,"Current"],["previousScanRound",data.previousRound,"Previous"]]) {
+        const panel=byId(id);panel.replaceChildren();
+        if (!round) continue;
+        const mode=round.mode==="focus" ? `Focused · ${round.mac} · channel ${round.channel}` : "Normal scan";
+        panel.append(element("h3",`${label} · Round ${round.number}`), element("span",mode,"result-badge"),
+          element("p",[round.status,round.message].filter((v,i,a)=>v && a.indexOf(v)===i).join(" · ")));
+        for (const row of round.results) {
+          panel.append(element("p",`${row.mac} · ${Number.isFinite(row.x) && Number.isFinite(row.y) ? positionText(row) : row.status || "No position"}`));
+        }
+        if (round.mode==="autoscan" && round.status==="success" && !round.results.length)
+          panel.append(element("p","No eligible devices found."));
       }
-      if (queuedFocus) byId("autoScanStatus").textContent="Focus queued for "+queuedFocus.mac;
-      else if (locked && activeName==="focus" && activeTarget) byId("autoScanStatus").textContent="Focus sent for "+activeTarget;
-      else if (previous) byId("autoScanStatus").textContent="Queued Focus cleared";
+      showOperationMode();
+      byId("autoScanStatus").textContent=data.pauseReason ? "Auto Scan paused · "+data.pauseReason :
+        queuedFocus ? "Focus queued for "+queuedFocus.mac : data.currentRound ? "Round in progress" :
+        autoLoop ? (focusedMac ? "Next focused round · "+focusedMac : "Waiting for next normal round") : "Auto Scan stopped";
       updateCandidateActions();controls();return;
     }
     if(data.type==="command_lock") {
@@ -317,17 +327,14 @@
       const key=`${data.commandId}:${data.sequence??JSON.stringify(data)}`;
       if(seen.has(key))return;seen.add(key);if(seen.size>2048)seen.delete(seen.values().next().value);
       if(data.kind==="shortlist") {showShortlist(data);return;}
-      if(data.kind==="batch") {batchResults=data.results;renderShortlist();}
+      if(data.kind==="batch") {batchCommandId=data.commandId;batchResults=data.results;renderShortlist();}
       block(data.commandId,data.command);
-      if(["autoscan","focus"].includes(data.command) && !queuedFocus && (data.phase==="end" || !controlPending))
-        byId("autoScanStatus").textContent=data.command==="focus" && autoLoop
-          ? "Resuming Auto Scan when the mesh is ready."
-          : data.message || (data.phase==="end" ? labels[data.command]+" · "+data.status : labels[data.command]);
-      if(["conf","sniff","autoscan","focus"].includes(data.command) && !(data.command==="focus" && autoLoop))
+      if (data.roundNumber) result.querySelector(".result-heading strong").textContent=`Round ${data.roundNumber} · ${labels[data.command]}`;
+      if(["conf","sniff","autoscan","focus"].includes(data.command))
         window.nodeMap?.event(data);
       if (["sniff","autoscan","focus"].includes(data.command)) {
         if (data.phase==="start") displayedTarget=null;
-        if (data.kind==="target" && data.command!=="sniff" && !(data.command==="focus" && autoLoop) &&
+        if (data.kind==="target" && data.command!=="sniff" &&
             (Number.isFinite(data.position?.x) || data.positionAlternatives?.length))
           displayedTarget=data.targetMac;
         if (data.phase==="end") activeTarget=null;

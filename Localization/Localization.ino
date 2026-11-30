@@ -1,6 +1,7 @@
 #include <WiFi.h>
 #include <cmath>
 #include "esp_wifi.h"
+#include "../root_node/time_slicing_protocol.h"
 
 uint8_t selfMAC[6] = { 0x44, 0x33, 0x22, 0x11, 0x00, 0x02 };
 uint8_t targetMAC[6] = { 0x44, 0x33, 0x22, 0x11, 0x00, 0x03 };
@@ -15,12 +16,6 @@ uint8_t capturedMac[6];
 // Path loss model parameters
 volatile double A = -60.0;
 volatile double n = 2.0; //1 - 4
-bool sameMAC(const uint8_t *mac1, const uint8_t *mac2) {
-  for (int i = 0; i < 6; i++) {
-    if (mac1[i] != mac2[i]) return false;
-  }
-  return true;
-}
 void printMAC(uint8_t *mac) {
   Serial.printf("%02X:%02X:%02X:%02X:%02X:%02X",
                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
@@ -30,7 +25,7 @@ double rssiToDistance(double rssi,double A,double n) {
 }
 void rssilogger(double rssi){
   totalrssi += rssi;
-  packetcounter++;;
+  packetcounter++;
 }
 void IRAM_ATTR sniffer(void *buf, wifi_promiscuous_pkt_type_t type) {
     if (type != WIFI_PKT_MGMT && type != WIFI_PKT_DATA) return;
@@ -38,32 +33,9 @@ void IRAM_ATTR sniffer(void *buf, wifi_promiscuous_pkt_type_t type) {
     wifi_promiscuous_pkt_t *packet = (wifi_promiscuous_pkt_t *)buf;
     uint8_t *frame = packet->payload;
 
-    uint16_t frameControl = frame[0] | (frame[1] << 8);
-    uint8_t frameType = (frameControl >> 2) & 0x03;
-
-    if (frameType != 0 && frameType != 2) return;
-
-    uint8_t *transmitterMAC;
-
-    if (frameType == 0) {
-        transmitterMAC = frame + 10;
-    } else {
-        bool toDS = frameControl & (1 << 8);
-        bool fromDS = frameControl & (1 << 9);
-
-        if (!toDS && !fromDS) transmitterMAC = frame + 10;
-        else if (toDS && !fromDS) transmitterMAC = frame + 10;
-        else if (!toDS && fromDS) transmitterMAC = frame + 16;
-        else transmitterMAC = frame + 24;
-    }
-
-    if (!sameMAC(transmitterMAC, targetMAC)) {
-        return;
-    }
-
-    // Safely capture data and let loop() do the heavy lifting
+    if (!TimeSliceProtocol::targetFrame(frame, packet->rx_ctrl.sig_len, targetMAC)) return;
     latestRssi = packet->rx_ctrl.rssi;
-    memcpy(capturedMac, transmitterMAC, 6);
+    memcpy(capturedMac, frame + 10, 6);
     targetPacketFlag = true;
 }
 void setup() {
@@ -95,8 +67,6 @@ void loop() {
 
         if (millis() - start1 < 7000) {
             rssilogger(latestRssi);
-            totalrssi += latestRssi;
-            packetcounter++;
         } else {
             if (packetcounter > 0) {
                 double avgRssi = totalrssi / packetcounter;
@@ -115,10 +85,13 @@ void loop() {
     if (Serial.available() > 0){
     String inputString = Serial.readStringUntil('\n');
     inputString.trim();
-    char charBuffer[50];
-    inputString.toCharArray(charBuffer, sizeof(charBuffer));
-    int itemsRead = sscanf(charBuffer, "%lf %lf", &A, &n);
-    if (itemsRead == 2) {
+    double reference, exponent;
+    char extra;
+    if (sscanf(inputString.c_str(), "%lf %lf %c", &reference, &exponent, &extra) == 2 &&
+        std::isfinite(reference) && reference >= -100 && reference <= -10 &&
+        std::isfinite(exponent) && exponent >= 0.5 && exponent <= 6) {
+      A = reference;
+      n = exponent;
       packetcounter = 0;
       totalrssi = 0;
       Serial.print("Successfully parsed! Value 1: ");
@@ -126,7 +99,7 @@ void loop() {
       Serial.print(" | Value 2: ");
       Serial.println(n, 4);
     } else {
-      Serial.println("Error: Please format as 'number1 number2'");
+      Serial.println("Enter A (-100 to -10 dBm) and n (0.5 to 6).");
     }
   }
     // Feed the task watchdog on CPU 1
