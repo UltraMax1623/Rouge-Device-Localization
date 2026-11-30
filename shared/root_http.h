@@ -13,6 +13,7 @@ NetworkClient client;
 String input, output;
 size_t written = 0;
 uint32_t connectedAt = 0;
+String nextSsid,nextPassword;
 bool started = false, applyWifi = false;
 
 void close() { client.stop(); input = ""; output = ""; written = 0; }
@@ -33,6 +34,7 @@ void route(const String &method, const String &target, const String &body) {
   const String path = query < 0 ? target : target.substring(0, query);
   JsonDocument doc;
   if (method == "GET" && path == "/api/status") {
+    doc["linkStage"]=linkStage; doc["stageSeconds"]=(millis()-linkStageSince)/1000;
     doc["rootApIP"] = mesh.getAPIP().toString(); doc["stationIP"] = WiFi.localIP().toString();
     doc["apMac"] = WiFi.softAPmacAddress(); doc["meshSSID"] = MESH_PREFIX;
     doc["serverIP"] = backendHost; doc["wifiSsid"] = ROUTER_SSID;
@@ -113,7 +115,7 @@ void route(const String &method, const String &target, const String &body) {
     String saved; serializeJson(doc, saved);
     const size_t bytes = prefs.putString("router", saved); prefs.end();
     if (!bytes) { error(500, "Could not save Wi-Fi settings"); return; }
-    ROUTER_SSID = ssid; ROUTER_PASSWORD = password; applyWifi = true;
+    nextSsid=ssid; nextPassword=password; applyWifi=true;
   } else { error(400, "Send serverIP, wifiSsid and wifiPassword, or numeric A and n"); return; }
   doc.clear(); doc["saved"] = true; json(200, doc);
 }
@@ -141,7 +143,11 @@ void service() {
     applyWifi = false;
     webSocket.disconnect();
     WiFi.disconnect(false, false);
-    mesh.configureRouterStation(ROUTER_SSID, ROUTER_PASSWORD);
+    ROUTER_SSID=nextSsid; ROUTER_PASSWORD=nextPassword; nextPassword="";
+    readProfile(); backendHost=""; loadBackendHost();
+    if (validBackendHost(cachedHost)) backendHost=cachedHost;
+  else if (!validBackendHost(backendHost) && validBackendHost(lastVerifiedHost)) backendHost=lastVerifiedHost;
+    beginBackendConnection();
     channelMigration.routerSettingsChanged();
     deviceLog("[WIFI] Saved router settings; reconnecting (mesh credentials unchanged)");
   }

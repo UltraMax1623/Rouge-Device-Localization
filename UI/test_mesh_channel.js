@@ -11,6 +11,14 @@ const server = spawn(process.execPath, [path.join(__dirname, "server.js")], {
   stdio: ["ignore", "pipe", "pipe"]
 });
 const sockets = [];
+const discovery = require("node:dgram").createSocket("udp4");
+let discovered = false, relayed = false;
+discovery.once("error", finish);
+discovery.once("message", packet => {
+  if (packet.toString() !== "RDL-PC/1 1abc") return finish(new Error("Bad discovery response"));
+  discovered = true;
+  if (relayed) finish();
+});
 const timeout = setTimeout(() => finish(new Error("WebSocket test timed out")), 5000);
 let finished = false;
 let startupOutput = "";
@@ -21,11 +29,12 @@ function finish(error) {
   finished = true;
   clearTimeout(timeout);
   for (const socket of sockets) socket.terminate();
+  try { discovery.close(); } catch {}
   server.kill();
   if (error) {
     console.error(error);
     process.exitCode = 1;
-  } else console.log("PASS backend relays mesh channel status");
+  } else console.log("PASS dashboard discovery and mesh channel status");
 }
 
 server.once("error", finish);
@@ -34,6 +43,7 @@ server.stdout.on("data", output => {
   const match = startupOutput.match(/Backend running on port (\d+)\./);
   if (!match || started) return;
   started = true;
+  discovery.bind(3001, "127.0.0.1", () => discovery.send("RDL-ROOT/1 1abc", Number(match[1]), "127.0.0.1"));
   const base = `ws://127.0.0.1:${match[1]}`;
   const ui = new WebSocket(`${base}/ws?role=ui`);
   sockets.push(ui);
@@ -53,7 +63,8 @@ server.stdout.on("data", output => {
     try {
       assert.equal(message.meshChannel, 11);
       assert.equal(message.routerChannel, 11);
-      finish();
+      relayed = true;
+      if (discovered) finish();
     } catch (error) { finish(error); }
   });
   ui.once("error", finish);

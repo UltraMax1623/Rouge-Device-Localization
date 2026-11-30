@@ -108,6 +108,18 @@ Rejoin the router to use the backend through its router-side PC address.
 | Download logs | Browser downloads the currently filtered log view as text. |
 | Disconnect | Stops polling and removes the API key from the PC-server session; does not disconnect root Wi-Fi. |
 
+On a new root, select the hotspot in Root Control and save its credentials. When
+changing hotspots, the root replies before switching. Reachable peers receive
+the channel change. A missing peer can rejoin later by searching for the root.
+The PC dashboard can connect as soon as the root has a hotspot IP, while peers
+are still rejoining. Root Control shows the current connection stage and elapsed time.
+
+Run the dashboard on the same LAN as the root. The root remembers the channel
+and verified dashboard address per hotspot. It can discover the PC using UDP
+port 3000 if the address changes. If the hotspot blocks broadcasts, enter the
+PC's LAN address in Root Control. The dashboard WebSocket uses TCP port 3000.
+
+
 Wi-Fi list visibility is the PC's, not the root's. Windows Wi-Fi/Location
 permissions and localized netsh output can affect enumeration; manual SSID
 entry is always available, including hidden networks. The selected router

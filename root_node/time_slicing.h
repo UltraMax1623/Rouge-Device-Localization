@@ -34,6 +34,13 @@ class MeasurementMesh : public painlessMesh {
   }
 
 #if ROOT_FIRMWARE
+  void suspendRouterStation() {
+    stationScan.task.disable();
+    esp_wifi_scan_stop();
+    WiFi.scanDelete();
+    WiFi.disconnect(false, false);
+  }
+
   void configureRouterStation(const String &ssid, const String &password) {
 #if MESH_REJOIN_DEBUG
     FW_LOG("[REJOIN] configureRouterStation: hotspot=%s radio=%d status=%d",

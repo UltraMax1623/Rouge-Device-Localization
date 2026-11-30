@@ -8,10 +8,18 @@ class MeshChannelMigration {
  public:
   enum class Phase : uint8_t { Idle, Preparing, Announcing, SwitchPending, Verifying, Confirming };
 
+#if !ROOT_FIRMWARE
+  void restoreChannel() {
+    Preferences prefs;
+    if (prefs.begin("mesh-rejoin",true)) lastRootChannel_=prefs.getUChar("channel",0);
+    if (lastRootChannel_>=1 && lastRootChannel_<=13) meshChannel=lastRootChannel_;
+  }
+#endif
   bool busy() const { return phase_ != Phase::Idle || scanning_; }
   uint8_t routerChannel() const { return routerChannel_; }
 #if ROOT_FIRMWARE
   void routerSettingsChanged() {
+    mesh.suspendRouterStation();
     routerChannel_ = 0; failedChannel_ = 0; failureCount_ = 0;
     bridgeConfigured_ = false; retryAfterMs_ = 0;
     // Let the existing scan/migration state machine find the new hotspot;
@@ -45,6 +53,12 @@ class MeshChannelMigration {
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(false);
     WiFi.disconnect(false, false);
+    if (!ROUTER_SSID.length()) return;
+    const uint8_t cached = storedRouterChannel();
+    if (cached && WiFi.scanNetworks(false,false,false,120,cached) >= 0) {
+      acceptScan(WiFi.scanComplete());
+      if (routerChannel_) { lastScanMs_ = millis(); return; }
+    }
     deviceLog("[CHANNEL] Boot scan for configured hotspot starting");
     const int count = WiFi.scanNetworks();
     acceptScan(count);
@@ -123,16 +137,16 @@ class MeshChannelMigration {
   void update() {
     const uint32_t now = millis();
 #if ROOT_FIRMWARE
-    const bool hotspotConnected = WiFi.status() == WL_CONNECTED && WiFi.SSID() == ROUTER_SSID;
+    const bool hotspotConnected = ROUTER_SSID.length() && WiFi.status() == WL_CONNECTED && WiFi.SSID() == ROUTER_SSID;
     const int hotspotChannel = hotspotConnected ? WiFi.channel() : 0;
     const bool routerRejoining = bridgeConfigured_ && routerChannel_ == meshChannel &&
         now - bridgeRequestedMs_ < ROUTER_REJOIN_GRACE_MS;
     if (!scanning_ && meshStarted && meshChannel == routerChannel_ &&
         !timeSlicing.busy() && !calibrationMode.active() &&
-        !routerRejoining && WiFi.status() == WL_CONNECTED && !hotspotConnected &&
+        !routerRejoining && !hotspotConnected &&
         now - lastRouterRepairMs_ >= 10000) {
       lastRouterRepairMs_ = now;
-      deviceLog("[CHANNEL] Root joined a mesh AP instead of hotspot; resetting router station scan");
+      deviceLog("[CHANNEL] Retrying hotspot association on active mesh channel");
       mesh.configureRouterStation(ROUTER_SSID, ROUTER_PASSWORD);
       bridgeConfigured(true);
     }
@@ -162,7 +176,7 @@ class MeshChannelMigration {
       }
       if (routerChannel_ && routerChannel_ != meshChannel &&
           (routerChannel_ != failedChannel_ ||
-           (failureCount_ < 3 && int32_t(now - retryAfterMs_) >= 0)) &&
+           int32_t(now - retryAfterMs_) >= 0) &&
           readyToMigrate()) {
         target_ = routerChannel_;
         oldChannel_ = meshChannel;
@@ -174,7 +188,7 @@ class MeshChannelMigration {
         lastSendMs_ = now - 500;
         deviceLogf("[CHANNEL] Preparing mesh migration %u -> %u", oldChannel_, target_);
       } else if (meshStarted && !timeSlicing.busy() && !calibrationMode.active() &&
-                 !routerRejoining && now - lastScanMs_ >= 60000 && !hotspotConnected) {
+                 ROUTER_SSID.length() && now - lastScanMs_ >= 60000 && !hotspotConnected) {
         lastScanMs_ = now;
         if (WiFi.scanNetworks(true) == WIFI_SCAN_RUNNING) {
           scanning_ = true;
@@ -188,16 +202,11 @@ class MeshChannelMigration {
       return;
     }
     if (phase_ == Phase::Preparing) {
-      if (allAcknowledged()) {
+      if (allAcknowledged() || now - phaseSinceMs_ >= 5000) {
         phase_ = Phase::Announcing;
         switchAtMs_ = now + 4000;
         lastSendMs_ = now - 500;
-        deviceLogf("[CHANNEL] All boards ready; committing channel %u", target_);
-      } else if (now - phaseSinceMs_ > 20000) {
-        markFailure();
-        phase_ = Phase::Idle;
-        deviceLog("[CHANNEL] Prepare timed out; mesh stays on old channel");
-        return;
+        deviceLogf("[CHANNEL] Root committing channel %u", target_);
       } else if (now - lastSendMs_ >= 500) {
         send("channel_prepare");
         lastSendMs_ = now;
@@ -223,28 +232,24 @@ class MeshChannelMigration {
       return;
     }
     if (phase_ == Phase::Verifying) {
-      if (meshStarted && mesh.getNodeList().size() >= TEST_BOARD_COUNT - 1 &&
-          allPeersRejoined() && hotspotChannel == target_) {
+      if (meshStarted && meshChannel == target_) {
         phase_ = Phase::Confirming;
         phaseSinceMs_ = now;
         lastSendMs_ = now - 500;
         for (unsigned i = 2; i <= TEST_BOARD_COUNT; ++i) acknowledged_[i] = false;
-        deviceLogf("[CHANNEL] Router and %u peers rejoined on channel %u",
-                   TEST_BOARD_COUNT - 1, target_);
+        deviceLogf("[CHANNEL] Root available on channel %u; confirming peers", target_);
       } else if (now - phaseSinceMs_ >= ROOT_VERIFY_MS) {
-        rollback(!hotspotConnected ? "root did not join hotspot within 30 seconds"
-                                   : "mesh peers did not rejoin within 30 seconds");
+        rollback("root mesh interface unavailable");
       }
     }
     if (phase_ == Phase::Confirming) {
       if (now - lastSendMs_ >= 500) { send("channel_confirm"); lastSendMs_ = now; }
-      if (allAcknowledged()) {
+      if (allAcknowledged() || now - phaseSinceMs_ >= 10000) {
         phase_ = Phase::Idle;
         failedChannel_ = 0;
         failureCount_ = 0;
-        deviceLogf("[CHANNEL] Migration complete: mesh and router channel %u", meshChannel);
-      } else if (now - phaseSinceMs_ > 10000) {
-        rollback("node confirmation missing");
+        deviceLogf("[CHANNEL] Root mesh settled on channel %u", meshChannel);
+
       }
     }
 #else
@@ -253,7 +258,11 @@ class MeshChannelMigration {
       if (peer == timeSlicing.rootNodeId()) rootReachable = true;
     if (rootReachable) {
       lastRootSeenMs_ = now;
-      lastRootChannel_ = meshChannel;
+      if (lastRootChannel_ != meshChannel) {
+        Preferences prefs;
+        if (prefs.begin("mesh-rejoin", false)) prefs.putUChar("channel", meshChannel);
+        lastRootChannel_ = meshChannel;
+      }
       searching_ = false;
     }
     if (phase_ == Phase::Preparing && now - phaseSinceMs_ > 25000) {
@@ -266,6 +275,8 @@ class MeshChannelMigration {
       phaseSinceMs_ = millis();
       return;
     }
+    if (phase_ == Phase::Verifying && rootReachable && now - phaseSinceMs_ >= ROOT_VERIFY_MS)
+      phase_ = Phase::Idle;
     if (phase_ == Phase::Verifying &&
         (now - phaseSinceMs_ >= ROOT_VERIFY_MS + 20000 ||
          (!rootReachable && now - phaseSinceMs_ >= ROOT_VERIFY_MS + 5000 &&
@@ -296,10 +307,18 @@ class MeshChannelMigration {
       // When already on the last known channel, the initial wait was its dwell.
       const bool tryKnown = !searching_ && lastRootChannel_ != meshChannel &&
           lastRootChannel_ >= first && lastRootChannel_ <= last;
-      const uint8_t next = tryKnown ? lastRootChannel_ :
+      uint8_t next = tryKnown ? lastRootChannel_ :
           (meshChannel < first || meshChannel >= last ? first : meshChannel + 1);
+      const int count = WiFi.scanNetworks(false,false,false,100);
+      for (int i=0; i<count; ++i) {
+        if (WiFi.BSSID(i) && !memcmp(WiFi.BSSID(i),root_AP_mac,6) && WiFi.SSID(i)==MESH_PREFIX) {
+          next = WiFi.channel(i);
+          break;
+        }
+      }
+      WiFi.scanDelete();
       searching_ = true;
-      lastSearchMs_ = now;
+      lastSearchMs_ = millis();
       deviceLogf("[CHANNEL] Searching for Root 01 on channel %u (25 s dwell)", unsigned(next));
       if (next != meshChannel) switchTo(next);
     }
@@ -331,9 +350,7 @@ class MeshChannelMigration {
 
   bool readyToMigrate() const {
 #if ROOT_FIRMWARE
-    return meshStarted && !timeSlicing.busy() && !calibrationMode.active() &&
-           calibrationMode.networkSynced() &&
-           timeSlicing.networkReadyForConfiguration(TEST_BOARD_COUNT);
+    return meshStarted && !timeSlicing.busy() && !calibrationMode.active() && !webCommandRunning && !wsCommandPending;
 #else
     return false;
 #endif
@@ -342,17 +359,6 @@ class MeshChannelMigration {
 #if ROOT_FIRMWARE
     for (unsigned board = 2; board <= TEST_BOARD_COUNT; ++board)
       if (!acknowledged_[board]) return false;
-    return true;
-#else
-    return false;
-#endif
-  }
-  bool allPeersRejoined() const {
-#if ROOT_FIRMWARE
-    const auto peers = mesh.getNodeList();
-    for (unsigned board = 2; board <= TEST_BOARD_COUNT; ++board)
-      if (std::find(peers.begin(), peers.end(), peerIds_[board]) == peers.end())
-        return false;
     return true;
 #else
     return false;
@@ -399,7 +405,7 @@ class MeshChannelMigration {
   void markFailure() {
     failedChannel_ = target_;
     if (failureCount_ < 3) ++failureCount_;
-    retryAfterMs_ = millis() + 120000;
+    retryAfterMs_ = millis() + (30000u << (failureCount_ - 1));
   }
   void acceptScan(int count) {
     int bestRssi = -1000;

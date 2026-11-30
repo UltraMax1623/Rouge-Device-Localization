@@ -32,7 +32,7 @@
       message("modelStatus", "Update the root firmware to enable manual A/n settings.");
     }
     status = value;
-    tags("rootSummary", [value.busy ? "Root busy" : "Root ready", `AP ${value.rootApIP}`, `Router ${value.stationIP}`,
+    tags("rootSummary", [value.busy ? "Root busy" : "Root ready", ...(value.linkStage ? [`${value.linkStage} · ${value.stageSeconds}s`] : []), `AP ${value.rootApIP}`, `Router ${value.stationIP}`,
       `Wi-Fi ${value.wifiConnected ? "connected" : "disconnected"}`, `Backend ${value.backendConnected ? "connected" : "disconnected"}`, `Channel ${value.meshChannel}`]);
     if (rootBoot !== value.bootId) {
       if (rootBoot !== null) message("logMessage", "Root restarted. Reading the new boot's history.");

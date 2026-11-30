@@ -207,6 +207,7 @@
     const facts=[`Hotspot: ${data.ssid||"not associated"}`,`Root IP: ${data.ip||"unknown"}`,`Server: ${data.serverIP}:${data.serverPort}`,
       `Channels: mesh ${data.meshChannel} / hotspot ${data.routerChannel||"unknown"}`,`A: ${number(data.A,2)} / n: ${number(data.n,2)}`,
       `Model: ${data.modelSynced?"synchronized":"sync pending"}`,`Mode: ${data.activeCommand||data.mode||"idle"}`,`Wi-Fi: ${data.rssi} dBm`,
+      ...(data.linkStage ? [`Connection: ${data.linkStage} (${data.stageSeconds}s)`] : []),
       `Uptime: ${data.uptimeSeconds}s`];
     facts.forEach(text=>factsPanel.append(element("span",text)));
   }

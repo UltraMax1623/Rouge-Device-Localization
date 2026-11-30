@@ -32,6 +32,7 @@ inline bool webCommandSupported(const String &name) {
 }
 
 void networkSnapshot(JsonDocument &doc) {
+  doc["linkStage"]=linkStage; doc["stageSeconds"]=(millis()-linkStageSince)/1000;
   doc["kind"]="network"; doc["rootMac"]=configuredMac(1);
   doc["serverIP"]=backendHost; doc["serverPort"]=BACKEND_PORT;
   doc["ssid"]=WiFi.SSID();doc["ip"]=WiFi.localIP().toString();

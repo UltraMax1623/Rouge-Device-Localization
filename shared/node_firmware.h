@@ -10,9 +10,8 @@
 #include "esp_mac.h"
 #include "painlessMesh.h"
 #include <ArduinoJson.h>
-#if ROOT_FIRMWARE
 #include <Preferences.h>
-#endif
+#include <WiFiUdp.h>
 #include <array>
 #include <vector>
 #include <utility>
@@ -64,10 +63,8 @@ void connectionWifiEvent(WiFiEvent_t event, WiFiEventInfo_t info)
   }
 }
 #endif
-String ROUTER_SSID = "Shan676-2.4G";
-String ROUTER_PASSWORD = "shangoudar1970";
-
-const char *BACKEND_HOST = "10.131.226.100"; // Used until a serverIP command saves another address.
+String ROUTER_SSID, ROUTER_PASSWORD;
+const char *BACKEND_HOST = "";
 const uint16_t BACKEND_PORT = 3000;
 
 WebSocketsClient webSocket;
@@ -84,8 +81,57 @@ bool validBackendHost(const String &host)
   return true;
 }
 
+// Cache verified endpoints separately from the operator's fallback address.
+String profileKey() {
+  uint32_t hash=2166136261u;
+  for (unsigned i=0;i<ROUTER_SSID.length();++i) hash=(hash^uint8_t(ROUTER_SSID[i]))*16777619u;
+  return String(hash,HEX);
+}
+String cachedHost;
+String lastVerifiedHost;
+uint8_t cachedChannel=0;
+uint8_t storedRouterChannel() { return cachedChannel; }
+void readProfile() {
+  cachedHost=""; cachedChannel=0;
+  Preferences prefs;
+  if (!prefs.begin("links",true)) return;
+  lastVerifiedHost=prefs.getString("lastHost","");
+  JsonDocument profile;
+  if (deserializeJson(profile,prefs.getString(profileKey().c_str(),"")) ||
+      profile["ssid"].as<String>()!=ROUTER_SSID) return;
+  cachedHost=profile["host"] | ""; cachedChannel=profile["channel"] | 0;
+}
+void rememberLink(bool dashboard) {
+  const uint8_t channel=WiFi.channel();
+  if (WiFi.SSID()!=ROUTER_SSID || !channel || channel>13) return;
+  if (cachedChannel==channel && (!dashboard || (cachedHost==backendHost && lastVerifiedHost==backendHost))) return;
+  JsonDocument profile;
+  profile["ssid"]=ROUTER_SSID; profile["channel"]=channel;
+  profile["host"]=dashboard ? backendHost : cachedHost;
+  String data; serializeJson(profile,data);
+  Preferences prefs;
+  if (prefs.begin("links",false) && prefs.putString(profileKey().c_str(),data)) {
+    cachedChannel=channel;
+    if (dashboard) {
+      cachedHost=backendHost;
+      if (lastVerifiedHost!=backendHost && prefs.putString("lastHost",backendHost))
+        lastVerifiedHost=backendHost;
+    }
+  }
+}
+WiFiUDP discovery;
+uint32_t discoveryAt=0, discoveryToken=0;
+uint32_t reconnectIntervalMs=1000;
+bool discoveryListening=false;
+void resetDiscovery() {
+  discovery.stop(); discoveryListening=false; discoveryToken=0; discoveryAt=millis();
+}
 void beginBackendConnection()
 {
+  resetDiscovery();
+  reconnectIntervalMs=1000;
+  webSocket.setReconnectInterval(reconnectIntervalMs);
+  if (!validBackendHost(backendHost)) return;
   webSocket.begin(backendHost.c_str(), BACKEND_PORT, "/ws?role=device");
   deviceLogf("[WS] Connecting to backend %s:%u", backendHost.c_str(), BACKEND_PORT);
 }
@@ -322,6 +368,8 @@ void webSocketEvent(WStype_t type, uint8_t *payload, size_t length)
   switch (type)
   {
   case WStype_CONNECTED:
+    reconnectIntervalMs=1000;
+    webSocket.setReconnectInterval(reconnectIntervalMs);
     sendCommandState();
     uiSnapshotPending = true;
     uiChannelPending = true;
@@ -330,6 +378,8 @@ void webSocketEvent(WStype_t type, uint8_t *payload, size_t length)
     break;
 
   case WStype_DISCONNECTED:
+    if (reconnectIntervalMs<8000) reconnectIntervalMs*=2;
+    webSocket.setReconnectInterval(reconnectIntervalMs);
     deviceLog("[WS] Disconnected from backend");
     break;
 
@@ -337,6 +387,7 @@ void webSocketEvent(WStype_t type, uint8_t *payload, size_t length)
     {
       JsonDocument request;
       if (deserializeJson(request, payload, length)) break;
+      if (strcmp(request["type"] | "", "state_ack")==0) { rememberLink(true); break; }
       if (strcmp(request["type"] | "", "command_state_request") == 0) {
         sendCommandState();
         break;
@@ -495,13 +546,51 @@ bool backendServiceAllowed()
   // Short-circuit before even asking the Wi-Fi driver for network details
   // while its radio belongs to the measurement controller.
   if (!RoundSafety::backendAllowed(timeSlicing.phase(), meshStarted, true,
-                                   calibrationMode.active() && !calibrationMode.backendSafe()) || channelMigration.busy())
+                                   calibrationMode.active() && !calibrationMode.backendSafe()))
     return false;
-  return WiFi.status() == WL_CONNECTED && WiFi.SSID() == ROUTER_SSID &&
+  return ROUTER_SSID.length() && WiFi.status() == WL_CONNECTED && WiFi.SSID() == ROUTER_SSID &&
          WiFi.channel() == meshChannel &&
          WiFi.localIP() != IPAddress(0, 0, 0, 0);
 }
 
+void discoverDashboard() {
+  if (!discoveryListening) discoveryListening=discovery.begin(3001);
+  if (!discoveryListening) return;
+  char packet[64]={};
+  const int size=discovery.parsePacket();
+  if (size>0) {
+    int n=discovery.read(packet,sizeof(packet)-1);
+    const String expected=String("RDL-PC/1 ")+String(discoveryToken,HEX);
+    const String candidate=discovery.remoteIP().toString();
+    if (discoveryToken && n==int(expected.length()) && expected==packet &&
+        discovery.remotePort()==BACKEND_PORT && validBackendHost(candidate) && candidate!=backendHost) {
+      webSocket.disconnect(); backendHost=candidate; beginBackendConnection(); return;
+    }
+  }
+  if (millis()-discoveryAt < (backendHost.length()?10000u:1000u)) return;
+  discoveryAt=millis(); discoveryToken=esp_random()|1u;
+  IPAddress broadcast(uint32_t(WiFi.localIP()) | ~uint32_t(WiFi.subnetMask()));
+  if (discovery.beginPacket(broadcast,BACKEND_PORT)) {
+    discovery.print(String("RDL-ROOT/1 ")+String(discoveryToken,HEX)); discovery.endPacket();
+  }
+}
+
+const char *linkStage="Waiting for hotspot";
+uint32_t linkStageSince=0;
+void updateLinkStage() {
+  static uint32_t checkedAt=0;
+  if (millis()-checkedAt < 250) return;
+  checkedAt=millis();
+  const char *stage=!ROUTER_SSID.length() ? "Choose hotspot in Root Control" :
+    WiFi.SSID()!=ROUTER_SSID || WiFi.status()!=WL_CONNECTED ?
+      (channelMigration.routerChannel() ? "Joining hotspot" : "Searching for hotspot") :
+    !uint32_t(WiFi.localIP()) ? "Waiting for DHCP" :
+    webSocket.isConnected() ? "Dashboard connected" : "IP acquired; connecting to dashboard";
+  if (strcmp(stage,linkStage)) {
+    deviceLogf("[LINK] %s (%u ms) -> %s",linkStage,unsigned(millis()-linkStageSince),stage);
+    linkStage=stage; linkStageSince=millis();
+  }
+}
 void publishNetworkStatus();
 
 void serviceBackend()
@@ -526,6 +615,7 @@ void serviceBackend()
     // Discard traffic left on the old connection while input was disabled.
     // Closing may block too, so do it only now, after the critical phase.
     wsCommandPending = false;
+    resetDiscovery();
     webSocket.disconnect();
     deviceLog("[WS] Resuming with a fresh connection; old buffered commands discarded");
     paused = false;
@@ -541,7 +631,10 @@ void serviceBackend()
     }
   }
 #endif
-  webSocket.loop();
+  static uint32_t lastProfileCheck=0;
+  if (now-lastProfileCheck >= 1000) { lastProfileCheck=now; rememberLink(false); }
+  if (!webSocket.isConnected()) discoverDashboard();
+  if (validBackendHost(backendHost)) webSocket.loop();
   if (webSocket.isConnected())
   {
     publishNetworkStatus();
@@ -1084,7 +1177,7 @@ bool restartMesh()
   {
     mesh.configureRouterStation(ROUTER_SSID, ROUTER_PASSWORD);
     channelMigration.bridgeConfigured(true);
-  }
+  } else mesh.suspendRouterStation();
 #endif
   mesh.setRoot(timeSlicing.isRoot());
   mesh.setContainsRoot(true);
@@ -1281,13 +1374,15 @@ void setup()
   beginModeIndicator();
 #if ROOT_FIRMWARE
   RootHttp::loadWifi();
+  readProfile();
   // Register custom MACs before a Wi-Fi scan initializes the driver.
   if (configureSelfMacs()) channelMigration.discoverAtBoot();
 #endif
 #if ROOT_FIRMWARE
   webSocket.onEvent(webSocketEvent);
-  webSocket.setReconnectInterval(5000);
   loadBackendHost();
+  if (validBackendHost(cachedHost)) backendHost=cachedHost;
+  else if (!validBackendHost(backendHost) && validBackendHost(lastVerifiedHost)) backendHost=lastVerifiedHost;
   Serial.printf("IP: %s\n", backendHost.c_str());
   beginBackendConnection();
 #endif
@@ -1298,6 +1393,9 @@ void setup()
   {
     macList.push_back(MacAddress{0x44, 0x33, 0x22, 0x11, 0x00, board});
   }
+#endif
+#if !ROOT_FIRMWARE
+  channelMigration.restoreChannel();
 #endif
   restartMesh();
   lastMeshRecoveryMs = millis();
@@ -1337,6 +1435,7 @@ void loop()
 
   MeshLogs::service();
 #if ROOT_FIRMWARE
+  if (!timeSlicing.timingCritical()) updateLinkStage();
   RootHttp::service();
   static uint32_t lastModelRevision = calibrationMode.modelRevision();
   if(lastModelRevision != calibrationMode.modelRevision()) {

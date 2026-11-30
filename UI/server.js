@@ -541,6 +541,13 @@ function sendText(res, statusCode, text) {
 if(activeCommandId)activeCommandTimer=setTimeout(finishTimedOutCommand,COMMAND_TIMEOUT_MS);
 server.listen(PORT, HOST, () => {
   const actualPort = server.address().port;
+  const discovery = require("node:dgram").createSocket("udp4");
+  discovery.on("error", error => console.warn("Dashboard discovery:",error.message));
+  discovery.on("message", (packet, peer) => {
+    const match = /^RDL-ROOT\/1 ([0-9a-f]{1,8})$/.exec(packet.toString("ascii"));
+    if (match && peer.port===3001) discovery.send("RDL-PC/1 "+match[1],peer.port,peer.address);
+  });
+  discovery.bind(actualPort,HOST);
   logToUi(`Backend running on port ${actualPort}.`);
   logToUi(`Open http://127.0.0.1:${actualPort} on this PC.`);
 });
