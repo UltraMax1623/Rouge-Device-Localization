@@ -25,7 +25,38 @@ AP and station interfaces. Only the root receives a custom AP address.
 The approved `54` prefix is unicast; the originally requested `55` prefix is
 multicast and unsuitable for an interface MAC.
 
+### AsyncTCP mesh listener on restart
+
+For AsyncTCP 3.6.1, apply [the mesh port reuse patch](tools/asynctcp-mesh-port-reuse.patch)
+to the AsyncTCP library selected by Arduino before compiling. From that library's
+folder, run the following commands, substituting your project path.
+
+```powershell
+git apply --check "D:/Code/Rouge Device Localization/tools/asynctcp-mesh-port-reuse.patch"
+git apply "D:/Code/Rouge Device Localization/tools/asynctcp-mesh-port-reuse.patch"
+```
+
+The patch lets the mesh listener reopen TCP port 5555 after a measurement while
+old connections are in TIME_WAIT. Rebuild and upload the root first to verify the
+fix, then rebuild the normal-node firmware with the same library.
+
 ## Dashboard
+
+### Live PC model comparison
+
+Use **Configure → Measured square** with a side of **1, 2, or 3 m**, then run
+**Auto Scan**, **Focus**, or **Sniff**. In **PC model comparison**, Ridge, k-NN,
+Random Forest, Small MLP, and Weighted Grid use the same per-window RSSI means
+in board order 01–04. The PC uses complete four-receiver windows and averages
+each model's positions across valid windows. An Auto Scan batch requires at
+least three packets per receiver. The comparisons do not change map positions.
+
+This requires the updated root firmware and PC server. The bundled model data
+lets the server run inference in Node.js. The initial regressors were trained
+on 2,250 labeled capture windows from 1–3 m squares, including 53 measured
+windows. To train on a new collection with the same CSV columns and split,
+run `python ml/export_pc_models.py --csv path/to/windows.csv` and restart the
+server. Export requires NumPy and scikit-learn.
 
 Run `npm ci --prefix UI`, then `npm start --prefix UI`. Open
 `http://127.0.0.1:3000` on the backend PC. On Windows, you can also run

@@ -1,4 +1,4 @@
-const names = new Set(["conf", "sniff", "status", "calibrate", "diagnose", "autoscan", "focus", "identify"]);
+const names = new Set(["conf", "sniff", "status", "calibrate", "diagnose", "autoscan", "focus", "identify", "set_an"]);
 function parseCommand(body, json = false) {
   let value;
   if (json) value = JSON.parse(body);
@@ -7,6 +7,7 @@ function parseCommand(body, json = false) {
     if (extra.length || command === "identify" && second !== undefined) throw new Error("Too many arguments.");
     if (["conf", "status", "autoscan"].includes(command) && first) throw new Error("This command takes no arguments.");
     value = { command, params: command === "sniff" ? { mac: first, channel: second === undefined ? 0 : Number(second) }
+      : command === "set_an" ? { A: Number(first), n: Number(second) }
       : { board: Number(first), distance: second === undefined ? 1 : Number(second) } };
   }
   if (!value || !names.has(value.command)) throw new Error("Unknown command.");
@@ -34,6 +35,12 @@ function parseCommand(body, json = false) {
       return { command: "focus", params: { mac, channel, scanId: params.scanId } };
     }
     return { command: value.command, params: { mac, channel } };
+  }
+  if (value.command === "set_an") {
+    const { A, n } = params;
+    if (!Number.isFinite(A) || A < -100 || A > -10 || !Number.isFinite(n) || n < 0.5 || n > 6)
+      throw new Error("Enter A from -100 to -10 dBm and n from 0.5 to 6.");
+    return { command: "set_an", params: { A, n } };
   }
   if (value.command === "identify") {
     if (!Number.isInteger(params.board) || params.board < 1 || params.board > 15)

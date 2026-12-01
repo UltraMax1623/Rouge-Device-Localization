@@ -1,7 +1,7 @@
 const http = require("node:http");
 const fs = require("node:fs");
 const path = require("node:path");
-const { randomUUID } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 const { WebSocketServer, WebSocket } = require("ws");
 const rootControl = require("./root-control").createRootControl();
 
@@ -10,8 +10,10 @@ const PORT = Number(process.env.PORT || 3000);
 const COMMAND_TIMEOUT_MS = Number(process.env.COMMAND_TIMEOUT_MS || 300000);
 const NETWORK_STATUS_TTL_MS = 15000;
 const PAGE_PATH = path.join(__dirname, "page.html");
+const SERVER_BUILD = createHash("sha256").update(fs.readFileSync(__filename)).digest("hex");
 
 const { parseCommand, parseControl, names: allowedCommands } = require("./commands");
+const { addLiveModelResults } = require("./live-models");
 
 function localOperator(request) {
   const address = request.socket.remoteAddress;
@@ -184,6 +186,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === "GET" && req.url === "/api/health") {
+    res.setHeader("X-RDL-Server-Build", SERVER_BUILD);
     return sendText(res, 200, "Backend is running.");
   }
 
@@ -277,7 +280,10 @@ const server = http.createServer(async (req, res) => {
         focusSelection = null; focusFailures = 0; pauseReason = "";
         queuedFocus = null;
         autoNextAt = 0;
-        publishFocusQueue();
+        roundNumber = 0;
+        previousRound = null;
+        autoShortlist = null;
+        lastAutoBatch = null;
       }
       const result = startCommand(command,params);
       logToUi(`Sent command "${command}" (${result.commandId}) to ESP32-S3.`);
@@ -422,6 +428,7 @@ webSockets.on("connection", (socket, request) => {
           message.expiresAt = Date.now() + 120000;
           autoShortlist = message;
         }
+        addLiveModelResults(message);
         if (message.command === "autoscan" && message.kind === "batch") lastAutoBatch = message;
         if (currentRound?.id === message.commandId) {
           message.roundNumber = currentRound.number;

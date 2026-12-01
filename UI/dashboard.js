@@ -1,6 +1,6 @@
 (() => {
   const byId=id=>document.getElementById(id);
-  const labels={autoscan:"Auto Scan",focus:"Focus",conf:"Node configuration",sniff:"Wi-Fi target capture",status:"Network status",calibrate:"A/n calibration",diagnose:"Measurement diagnostics",identify:"Identify board"};
+  const labels={autoscan:"Auto Scan",focus:"Focus",conf:"Node configuration",sniff:"Wi-Fi target capture",status:"Network status",calibrate:"A/n calibration",diagnose:"Measurement diagnostics",identify:"Identify board",set_an:"Set A/n"};
   const terminal=byId("terminalOutput"), result=byId("commandResult");
   const operationMode=byId("operationMode");
   const boardSelect=byId("boardSelect");
@@ -202,6 +202,8 @@
       factsPanel.append(element("span","Waiting for root telemetry"));
       return;
     }
+    byId("modelA").placeholder = Number.isFinite(data.A) ? String(data.A) : "";
+    byId("modelN").placeholder = Number.isFinite(data.n) ? String(data.n) : "";
     const lastUpdate=new Date(data.receivedAt).toLocaleTimeString();
     factsPanel.append(element("span",current ? `Updated ${lastUpdate}` : `Last known at ${lastUpdate} · awaiting fresh telemetry`,current?"":"network-stale"));
     const facts=[`Hotspot: ${data.ssid||"not associated"}`,`Root IP: ${data.ip||"unknown"}`,`Server: ${data.serverIP}:${data.serverPort}`,
@@ -281,11 +283,41 @@
       if (data.distances?.length) item.append(table(["MEASURED TARGET","DISTANCE"],data.distances.map(row=>[row.targetMac,Number.isFinite(row.meters)?number(row.meters,2)+" m":row.status||"Unavailable"])));
     }
   }
+  function renderPcModels(data) {
+    const rows = data.kind === "batch" ? data.results : [{ mac:data.targetMac, pcModels:data.pcModels }];
+    if (!rows?.some(row => row.pcModels)) return;
+    byId("pcModelComparison").hidden = false;
+    const round = data.roundNumber ? `Round ${data.roundNumber} · ` : "";
+    const side = data.squareSideMeters ? `${data.squareSideMeters} m square · ` : "";
+    byId("pcModelSummary").textContent = `${round}${side}Coordinates in metres relative to Root 01.`;
+    const methods = ["ridge", "knn", "forest", "mlp", "weightedGrid"];
+    byId("pcModelResults").replaceChildren(table(
+      ["Target", "RSSI 01–04 (dBm)", "Windows", "Ridge", "k-NN", "Random Forest", "Small MLP", "Weighted Grid", "Status"],
+      rows.map(({mac, pcModels: comparison}) => [
+        mac,
+        comparison?.meanRssi?.map(value => number(value, 1)).join(" / ") ?? "—",
+        comparison?.windowsTotal ? `${comparison.windowsUsed}/${comparison.windowsTotal}` : "—",
+        ...methods.map(method => comparison?.estimates?.[method] ? positionText(comparison.estimates[method]) : "—"),
+        comparison?.status || ""
+      ])
+    ));
+  }
   function receive(data) {
     window.dispatchEvent(new CustomEvent("console-message",{detail:data}));
     if(data.type==="network_status"){network(data);return;}
     if(data.type==="focus_queue"){
       if (!latestRounds && (data.autoLoop || data.previousRound)) operationMode.value="auto";
+      const firstRound = data.currentRound?.number === 1 && data.currentRound.mode === "autoscan";
+      if (firstRound && data.currentRound.id !== latestRounds?.currentRound?.id &&
+          data.currentRound.id !== shortlist?.commandId) {
+        clearTimeout(expiryTimer);
+        shortlist = null;
+        batchCommandId = null;
+        batchResults = [];
+        dismissedCandidates.clear();
+        byId("autoScanShortlist").replaceChildren();
+        byId("pcModelComparison").hidden = true;
+      }
       latestRounds=data;
       queuedFocus=data.selection;
       autoLoop=data.autoLoop;
@@ -327,6 +359,7 @@
     if(data.type==="command_event") {
       const key=`${data.commandId}:${data.sequence??JSON.stringify(data)}`;
       if(seen.has(key))return;seen.add(key);if(seen.size>2048)seen.delete(seen.values().next().value);
+      if (data.kind === "batch" || data.kind === "target") renderPcModels(data);
       if(data.kind==="shortlist") {showShortlist(data);return;}
       if(data.kind==="batch") {batchCommandId=data.commandId;batchResults=data.results;renderShortlist();}
       block(data.commandId,data.command);
@@ -440,6 +473,10 @@
     }
   };
   byId("statusButton").onclick=()=>send("status");
+  byId("modelForm").onsubmit=event=>{
+    event.preventDefault();
+    send("set_an",{A:byId("modelA").valueAsNumber,n:byId("modelN").valueAsNumber});
+  };
   byId("identifyForm").onsubmit=event=>{
     event.preventDefault();
     send("identify",{board:Number(identifyBoard.value)});

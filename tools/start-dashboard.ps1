@@ -43,6 +43,7 @@ function Get-DashboardState {
         if ($page.Content -notmatch '<title>Device Localization Console</title>') { return 'other' }
         $rootPage = Invoke-WebRequest -Uri $rootDashboardUrl -UseBasicParsing -TimeoutSec 2
         if ($rootPage.Content -notmatch '<title>Root Control') { return 'other' }
+        if ($health.Headers['X-RDL-Server-Build'] -ne $expectedServerBuild) { return 'stale' }
         return 'ready'
     } catch {
         if ($_.Exception.Response) { return 'other' }
@@ -67,10 +68,12 @@ try {
         Write-Output "Root URL: $rootDashboardUrl"
         exit 0
     }
+    $expectedServerBuild = (Get-FileHash -LiteralPath (Join-Path $uiPath 'server.js') -Algorithm SHA256).Hash
     $launcherMutex = New-Object System.Threading.Mutex($false, 'Local\RougeDeviceLocalizationDashboardLauncher')
     $ownsMutex = $launcherMutex.WaitOne(0)
     if (-not $ownsMutex) { exit 0 }
     $status = Get-DashboardState
+    if ($status -eq 'stale') { throw "An older dashboard backend is still running on port $port. Stop that server and run Start Dashboard.cmd again. Closing the browser tabs leaves the server running." }
     if ($status -eq 'other') { throw "Port $port is used by another application or an older dashboard server. Free the port and relaunch. The standard root firmware connects to PC port 3000." }
     if ($status -ne 'ready') {
         $logPath = Join-Path $projectPath '.build\launcher'

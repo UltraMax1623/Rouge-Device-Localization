@@ -9,12 +9,29 @@
   let configureResult = null;
   let pendingSniffEnd = false;
   let targetResult=null;
-  let batchResult=null;
+  const targets = new Map();
+  let pendingBatch = null;
+  let menuTarget = null;
+  let inspectedId = null;
+  const mapHint = "Click a marker or line to isolate its label. Right-click a target to remove it.";
+  const removeButton = document.getElementById("mapRemoveTarget");
+  const prediction = document.getElementById("mapPrediction");
+  const hasPosition = point => Number.isFinite(point?.x) && Number.isFinite(point?.y);
+  const pcModels = {
+    ridge: { label: "Ridge", color: "#913ba5", shape: "ellipse" },
+    knn: { label: "k-NN", color: "#087e8b", shape: "triangle" },
+    forest: { label: "Random Forest", color: "#267343", shape: "round-rectangle" },
+    mlp: { label: "Small MLP", color: "#bb4129", shape: "pentagon" },
+    weightedGrid: { label: "Weighted Grid", color: "#ce8000", shape: "diamond" }
+  };
+  const hasPcPosition = estimates => Object.keys(pcModels).some(model => hasPosition(estimates?.[model]));
+  const keyFor = event => `${event.layoutBootId}:${event.layoutRevision}`;
   const sniffReports=new Map();
   if (typeof cytoscape !== "function") {
     status.textContent = "Map library unavailable. Run npm install in UI and restart the backend.";
     emptyState.hidden = true;
     scrollZoom.disabled = true;
+    prediction.disabled = true;
     window.nodeMap = { event() {} }; return;
   }
   const antenna = document.createElement("canvas");
@@ -45,7 +62,7 @@
   const antennaImage = antenna.toDataURL();
   const graph = cytoscape({
     container: document.getElementById("nodeMap"), elements: [],
-    layout: { name: "preset" }, autoungrabify: true,
+    layout: { name: "preset" }, autoungrabify: true, autounselectify: true,
     minZoom: 0.02, maxZoom: 8, userZoomingEnabled: scrollZoom.checked,
     style: [
       { selector: "node", style: { label: "data(label)", "background-color": "#319cf0",
@@ -67,14 +84,24 @@
         "z-index": 2, "font-weight": 700, "text-background-color": "#ffffff",
         "text-background-opacity": 0.9, "text-background-padding": 2
       } },
-      { selector: "node.range-estimate", style: {
-        "background-color": "#2474bf", shape: "ellipse", width: 16, height: 16,
-        "text-valign": "top", "text-margin-y": -8, "z-index": 3
+      { selector: "node.pc-prediction", style: {
+        "background-color": "data(color)", shape: "data(shape)",
+        width: 23, height: 23, "border-width": 2, "z-index": 3,
+        "font-size": 11, "font-weight": 700, "text-background-color": "#fff",
+        "text-background-opacity": 0.92, "text-background-padding": 2
       } },
       { selector: "edge", style: { label: "data(label)", width: 2, "line-color": "#9eafc2",
         "font-size": 11, "text-background-color": "#fff", "text-background-opacity": 0.9 } },
       { selector: "edge.sniff", style: { "line-color":"#d8a244", "line-style":"dashed" } },
-      { selector: ":selected", style: { "border-color": "#ffb020", "line-color": "#ffb020" } }
+      { selector: ".map-label-muted", style: { "text-opacity": 0 } },
+      { selector: ".map-inspected", style: {
+        "z-index-compare": "manual", "z-index": 100,
+        color: "#fff", "font-size": 14, "font-weight": 700,
+        "text-background-color": "#15263d", "text-background-opacity": 1,
+        "text-background-padding": 5, "text-background-shape": "roundrectangle"
+      } },
+      { selector: "node.map-inspected", style: { "border-color": "#15263d", "border-width": 4 } },
+      { selector: "edge.map-inspected", style: { "line-color": "#236eaa", width: 4 } }
     ]
   });
   function fitMap() {
@@ -89,30 +116,37 @@
   document.getElementById("mapZoomIn").onclick = () => graph.zoom(graph.zoom()*1.3);
   document.getElementById("mapZoomOut").onclick = () => graph.zoom(graph.zoom()/1.3);
   scrollZoom.onchange = () => graph.userZoomingEnabled(scrollZoom.checked);
-  graph.on("tap", "node", event => {
-    if (event.target.hasClass("range-estimate")) {
-      const { x, y } = event.target.data("coordinates");
-      details.textContent = `${event.target.data("targetMac")}\nRange-based estimate: (${x.toFixed(3)}, ${y.toFixed(3)}) m`;
+  prediction.onchange = () => {
+    closeTargetMenu();
+    graph.nodes(".target").remove();
+    for (const [mac, reading] of targets) drawTarget(mac, reading);
+    refreshInspection();
+    fitMap();
+  };
+  function showNodeDetails(node) {
+    if (node.hasClass("target")) {
+      const point = node.data("coordinates");
+      const method = node.data("predictionLabel") || (point.method === "weighted-grid" ? "Weighted grid" :
+        node.id() === node.data("targetMac") ? "Range-based estimate" : "Possible range-based position");
+      const distances = node.connectedEdges(".predicted-range").map(edge =>
+        `Node ${edge.source().id().slice(-2)}: ${edge.data("label")}`);
+      details.textContent = [
+        `Target ${node.data("targetMac")}`,
+        `${method}: (${point.x.toFixed(3)}, ${point.y.toFixed(3)}) m`,
+        ...distances
+      ].join("\n");
       return;
     }
-    if(event.target.hasClass("target") && !event.target.hasClass("batch-target") && targetResult) {
-      const p=event.target.data("coordinates");
-      details.textContent=`Target ${targetResult.targetMac}\nPosition: (${p.x.toFixed(3)}, ${p.y.toFixed(3)}) m\n${targetResult.message}`;
-      return;
-    }
-    const report = reports.get(event.target.id());
-    if (event.target.hasClass("batch-target")) {
-      const point=event.target.data("coordinates");
-      const method=point.method==="weighted-grid" ? "Weighted grid" : "Rough estimate";
-      details.textContent=`${event.target.id()}\n${method}: (${point.x.toFixed(2)}, ${point.y.toFixed(2)}) m`;
-      return;
-    }
+    const report = reports.get(node.id());
     if(!report)return;
     details.textContent = `${report.reporterMac}\nPosition: (${report.position.x.toFixed(3)}, ${report.position.y.toFixed(3)}) m\nStatus: ${report.status}\n` +
       (report.distances || []).map(d => `${d.targetMac}: ${Number.isFinite(d.meters) ? d.meters.toFixed(3)+" m" : d.status}`).join("\n");
-  });
-  graph.on("tap", "edge", event => {
-    const edge = event.target;
+  }
+  function showEdgeDetails(edge) {
+    if (edge.hasClass("predicted-range")) {
+      details.textContent = `Node ${edge.source().id().slice(-2)} to predicted target ${edge.target().data("targetMac")}: ${edge.data("label")}`;
+      return;
+    }
     if(edge.hasClass("sniff")) {
       const mac = edge.target().data("targetMac") || edge.target().id();
       details.textContent=`${edge.source().id()} to target ${mac}: ${edge.data("label")} (mean across valid capture cycles)`;
@@ -128,25 +162,133 @@
       lines.push(`${a} -> ${b}: ${Number.isFinite(d?.meters) ? d.meters.toFixed(3)+" m" : "unavailable"}`);
     }
     details.textContent = lines.join("\n");
+  }
+  function refreshInspection() {
+    graph.elements().removeClass("map-inspected map-label-muted");
+    const inspected = inspectedId === null ? graph.collection() : graph.getElementById(inspectedId);
+    if (inspected.empty()) {
+      inspectedId = null;
+      details.textContent = mapHint;
+      return;
+    }
+    graph.elements().not(inspected).addClass("map-label-muted");
+    inspected.addClass("map-inspected");
+    if (inspected.isNode()) showNodeDetails(inspected);
+    else showEdgeDetails(inspected);
+  }
+  graph.on("tap", event => {
+    inspectedId = event.target === graph ? null : event.target.id();
+    refreshInspection();
   });
-  function batchMapStatus() {
-    const { results } = batchResult;
-    const count = graph.nodes(".batch-target").length;
-    if (count) return `${count}/${results.length} shortlist positions estimated.`;
-    if (!results.length) return "Auto Scan found no eligible devices in this pass.";
-    if (results.every(row=>row.status==="Configure nodes first"))
-      return "Run Configure nodes to place targets on the map.";
-    return `No positions estimated for ${results.length} shortlisted ${results.length===1?"device":"devices"}. See Discovered devices for details.`;
+  function closeTargetMenu() {
+    menuTarget = null;
+    removeButton.hidden = true;
   }
-  function addRangeEstimate(mac, point, scale, label) {
-    if (!Number.isFinite(point?.x) || !Number.isFinite(point?.y)) return mac;
-    const id = `range-${mac}`;
+  function targetElements(mac) {
+    return graph.nodes(".target").filter(node => node.data("targetMac") === mac);
+  }
+  graph.on("cxttap", "node.target", event => {
+    menuTarget = event.target.data("targetMac");
+    const point = event.renderedPosition ?? event.target.renderedPosition();
+    removeButton.hidden = false;
+    const view = removeButton.parentElement;
+    removeButton.style.left = `${Math.max(0, Math.min(point.x, view.clientWidth - removeButton.offsetWidth))}px`;
+    removeButton.style.top = `${Math.max(0, Math.min(point.y, view.clientHeight - removeButton.offsetHeight))}px`;
+    removeButton.focus();
+  });
+  document.addEventListener("pointerdown", event => {
+    if (event.target !== removeButton) closeTargetMenu();
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape") closeTargetMenu();
+  });
+  removeButton.onclick = () => {
+    if (!menuTarget) return;
+    const mac = menuTarget;
+    targets.delete(mac);
+    targetElements(mac).remove();
+    if (inspectedId !== null) refreshInspection();
+    closeTargetMenu();
+    status.textContent = `${mac} removed. ${targets.size} saved target positions on the map.`;
+    if (inspectedId === null) details.textContent = "A new position update can place this target on the map again.";
+  };
+
+  function drawPrediction(mac, id, point, model, compare) {
+    const scale = graph.scratch("metreScale") || 80;
+    const { label, color, shape } = model;
     const coordinates = `(${point.x.toFixed(2)}, ${point.y.toFixed(2)}) m`;
-    graph.add({data:{id,label:`${label}\n${coordinates}`,coordinates:point,targetMac:mac},classes:"target range-estimate",
-      position:{x:point.x*scale,y:-point.y*scale}});
-    return id;
+    const device = compare ? mac.slice(-5) : mac;
+    graph.add({
+      data: { id, label: `${label} · ${device}\n${coordinates}`, coordinates: point, targetMac: mac,
+        predictionLabel: label, color, shape },
+      classes: "target pc-prediction",
+      position: { x: point.x * scale, y: -point.y * scale }
+    });
+    if (!compare) drawTargetLinks(id, point, true);
   }
-  function render(showBatch=true) {
+  function drawTargetLinks(id, point, predicted, ranges = []) {
+    for (const report of predicted ? reports.values() : ranges) {
+      const anchor = report.reporterMac;
+      if (graph.getElementById(anchor).empty()) continue;
+      const metres = predicted
+        ? Math.hypot(point.x - report.position.x, point.y - report.position.y)
+        : report.distances?.[0]?.meters;
+      if (Number.isFinite(metres)) {
+        graph.add({data:{id:`target-${id}-${anchor}`,source:anchor,target:id,label:`${metres.toFixed(2)} m`},
+          classes:predicted ? "sniff predicted-range" : "sniff"});
+      }
+    }
+  }
+  function drawTarget(mac, reading) {
+    const { position, estimates, alternatives = [], ranges = [], batch } = reading;
+    const mode = prediction.value;
+    if (mode === "all" && hasPcPosition(estimates)) {
+      for (const [key, model] of Object.entries(pcModels)) {
+        if (hasPosition(estimates[key])) drawPrediction(mac, `pc-${key}-${mac}`, estimates[key], model, true);
+      }
+      return;
+    }
+    if (Object.hasOwn(pcModels, mode)) {
+      if (hasPosition(estimates?.[mode])) drawPrediction(mac, `pc-${mode}-${mac}`, estimates[mode], pcModels[mode], false);
+      return;
+    }
+    const scale = graph.scratch("metreScale") || 80;
+    if (hasPosition(position) && graph.getElementById(mac).empty()) {
+      const method = position.method === "weighted-grid" ? "Weighted grid" : batch ? "" : "Range-based";
+      const label = [mac, method, `(${position.x.toFixed(2)}, ${position.y.toFixed(2)}) m`].filter(Boolean).join("\n");
+      graph.add({data:{id:mac,label,coordinates:position,targetMac:mac},classes:batch ? "target batch-target" : "target",
+        position:{x:position.x*scale,y:-position.y*scale}});
+      drawTargetLinks(mac, position, position.method === "weighted-grid", ranges);
+    }
+    for (const [index, point] of alternatives.entries()) {
+      graph.add({data:{id:`alternative-${mac}-${index}`,label:`Possible target ${index+1}`,coordinates:point,targetMac:mac},
+        classes:"target",position:{x:point.x*scale,y:-point.y*scale}});
+    }
+  }
+  function updateTarget(mac, reading) {
+    if (menuTarget === mac) closeTargetMenu();
+    const old = targets.get(mac);
+    const rootResult = hasPosition(reading.position) || reading.alternatives?.length ? reading : old;
+    const latest = { ...rootResult, estimates: hasPcPosition(reading.estimates) ? reading.estimates : old?.estimates };
+    targets.set(mac, latest);
+    targetElements(mac).remove();
+    drawTarget(mac, latest);
+    if (inspectedId !== null) refreshInspection();
+  }
+  function applyBatch(event) {
+    const firstTargets = targets.size === 0;
+    let updated = 0;
+    for (const point of event.results) {
+      const estimates = point.pcModels?.estimates;
+      if (!hasPosition(point) && !hasPcPosition(estimates)) continue;
+      updateTarget(point.mac, {position:point,estimates,batch:true});
+      updated++;
+    }
+    status.textContent = `Updated ${updated}/${event.results.length} shortlist positions. ${targets.size} saved target positions on the map.`;
+    if (firstTargets && updated) fitMap();
+    if (!reports.size) status.textContent = "Run Configure nodes to place targets on the map.";
+  }
+  function render() {
     const elements = [], placed = new Set(), unavailable = [];
     const positions=[...reports.values()].map(r=>r.position).filter(p=>Number.isFinite(p?.x)&&Number.isFinite(p?.y));
     let separation=Infinity;
@@ -183,7 +325,10 @@
         classes: measuredLink ? "measured-link" : ""
       });
     }
-    graph.elements().remove(); graph.add(elements); fitMap();
+    closeTargetMenu();
+    graph.elements().remove(); graph.add(elements);
+    for (const [mac, reading] of targets) drawTarget(mac, reading);
+    fitMap();
     const error = [...reports.values()].find(r=>Number.isFinite(r.position?.fitRmseMeters))?.position.fitRmseMeters;
     const measured = [...reports.values()].some(r=>r.position?.status === "measured");
     const description = measured ? "Measured anchor layout. " :
@@ -191,18 +336,7 @@
     status.textContent = `${placed.size}/${reports.size} nodes positioned. ${description}` +
       (Number.isFinite(error) ? `Fit RMSE: ${error.toFixed(3)} m. ` : "") +
       (unavailable.length ? `No position: ${unavailable.join(", ")}` : "");
-    details.textContent = "Select a node or connection for details. Drag the background to pan.";
-    if (showBatch && batchResult && layoutKey===`${batchResult.layoutBootId}:${batchResult.layoutRevision}`) {
-      for (const point of batchResult.results) {
-        if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || graph.getElementById(point.mac).nonempty()) continue;
-        const label = point.method === "weighted-grid" ? `${point.mac}\nWeighted grid` : point.mac;
-        graph.add({data:{id:point.mac,label,coordinates:point},classes:"target batch-target",
-          position:{x:point.x*scale,y:-point.y*scale}});
-        addRangeEstimate(point.mac, point.rangePosition, scale, `Range-based · ${point.mac.slice(-5)}`);
-      }
-      status.textContent=batchMapStatus();
-      fitMap();
-    }
+    refreshInspection();
   }
   function applyConfigureDistances() {
     if(configureResult?.status!=="success")return;
@@ -213,20 +347,15 @@
   }
   window.nodeMap = {
     resize() {graph.resize();fitMap();},
-    clearFocus() {
-      targetResult=null;
-      sniffReports.clear();
-      pendingSniffEnd=false;
-      render();
-    },
     applyLayout(snapshot) {
       if(snapshot.stale || !Number.isInteger(snapshot.layoutRevision))return;
-      const key=`${snapshot.layoutBootId}:${snapshot.layoutRevision}`;
+      const key=keyFor(snapshot);
       if(key===layoutKey)return;
       if(targetResult && targetResult.layoutBootId===snapshot.layoutBootId &&
           snapshot.layoutRevision < targetResult.layoutRevision) return;
       layoutKey=key;
       reports.clear();
+      targets.clear();
       if(targetResult && key!==`${targetResult.layoutBootId}:${targetResult.layoutRevision}`) {
         targetResult=null;sniffReports.clear();pendingSniffEnd=false;
       }
@@ -241,19 +370,25 @@
       }
       applyConfigureDistances();
       render();
+      if (pendingBatch && keyFor(pendingBatch) === layoutKey) {
+        applyBatch(pendingBatch);
+        pendingBatch = null;
+      }
       if(!reports.size)status.textContent="Run Configure to establish anchor positions.";
       if(pendingSniffEnd && targetResult) this.event({command:pendingSniffEnd,phase:"end"});
     },
     event(event) {
     if(["sniff","autoscan","focus"].includes(event.command)) {
-      if(event.phase==="data" && event.kind==="batch") { batchResult=event;render();return; }
+      if(event.phase==="data" && event.kind==="batch") {
+        if (keyFor(event) === layoutKey) applyBatch(event);
+        else pendingBatch = event;
+        return;
+      }
       if(event.phase === "start") {
         sniffReports.clear();targetResult=null;pendingSniffEnd=false;
-        if(event.command==="sniff") batchResult=null;
-        if(event.command!=="autoscan") graph.elements(".target, .sniff").remove();
         status.textContent=event.command==="autoscan"
-          ? `Auto Scan running. ${batchResult && layoutKey===`${batchResult.layoutBootId}:${batchResult.layoutRevision}` ? batchMapStatus() : "Waiting for the first completed batch."}`
-          : "Capturing target traffic; the map shows the active anchor layout.";
+          ? "Auto Scan running. Targets show their last known positions."
+          : "Capturing target traffic. Targets show their last known positions.";
       }
       if(event.phase === "data" && event.kind === "sniff") {
         sniffReports.set(event.reporterMac,event);
@@ -263,25 +398,21 @@
         if(event.command==="autoscan" && !targetResult) return;
         pendingSniffEnd=targetResult && layoutKey!==`${targetResult.layoutBootId}:${targetResult.layoutRevision}` ? event.command : false;
         if(pendingSniffEnd)return;
-        render(event.command!=="focus");
-        const scale = graph.scratch("metreScale") || 80;
-        if(Number.isFinite(targetResult?.position?.x)&&Number.isFinite(targetResult?.position?.y)) {
-          const target=targetResult.targetMac;
-          const label=targetResult.position.method==="weighted-grid" ? "WEIGHTED GRID" : "RANGE-BASED";
-          if(graph.getElementById(target).empty())graph.add({data:{id:target,label:`${label}\n(${targetResult.position.x.toFixed(2)}, ${targetResult.position.y.toFixed(2)}) m`,coordinates:targetResult.position},classes:"target",position:{x:targetResult.position.x*scale,y:-targetResult.position.y*scale}});
-          const rangeTarget = addRangeEstimate(target, targetResult.rangePosition, scale, "RANGE-BASED");
-          const showRanges = rangeTarget !== target || targetResult.position.method !== "weighted-grid";
-          for(const report of showRanges ? sniffReports.values() : []) {
-            const value=report.distances?.[0]?.meters;
-            if(Number.isFinite(value)&&!graph.getElementById(report.reporterMac).empty())graph.add({data:{id:`target-${report.reporterMac}`,source:report.reporterMac,target:rangeTarget,label:`${value.toFixed(2)} m`},classes:"sniff"});
-          }
-          status.textContent=targetResult.message;
-        } else status.textContent=targetResult?.message||"No target position available. Check traffic and Configure anchor positions.";
-        for(const [index,p] of (targetResult?.positionAlternatives||[]).entries()) {
-          graph.add({data:{id:`alternative-${index}`,label:`Possible target ${index+1}`,coordinates:p},
-            classes:"target",position:{x:p.x*scale,y:-p.y*scale}});
+        const alternatives = (targetResult?.positionAlternatives || []).filter(hasPosition);
+        const estimates = targetResult?.pcModels?.estimates;
+        if (hasPosition(targetResult?.position) || alternatives.length || hasPcPosition(estimates)) {
+          const firstTarget = targets.size === 0;
+          updateTarget(targetResult.targetMac, {
+            position: targetResult.position,
+            estimates,
+            alternatives,
+            ranges: [...sniffReports.values()]
+          });
+          if (firstTarget) fitMap();
         }
-        fitMap();
+        status.textContent=targetResult?.message || "No target position available. Check traffic and Configure anchor positions.";
+        targetResult = null;
+        sniffReports.clear();
       }
       return;
     }

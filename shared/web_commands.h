@@ -28,7 +28,7 @@ bool acknowledgeBoardIdentification(uint32_t peer, unsigned board, uint32_t id) 
 }
 
 inline bool webCommandSupported(const String &name) {
-  return name=="conf" || name=="sniff" || name=="autoscan" || name=="focus" || name=="status" || name=="calibrate" || name=="diagnose" || name=="identify";
+  return name=="conf" || name=="sniff" || name=="autoscan" || name=="focus" || name=="status" || name=="calibrate" || name=="diagnose" || name=="identify" || name=="set_an";
 }
 
 void networkSnapshot(JsonDocument &doc) {
@@ -147,6 +147,20 @@ void dispatchWebCommand(const String &id,const String &name,JsonDocument &params
     if(!beginWebLifecycle(id))return;
     JsonDocument data;networkSnapshot(data);commandEnvelope(data,id,"data");queueCommandEvent(data);
     endWebCommand("success");return;
+  }
+  if (name=="set_an") {
+    if (!params["A"].is<double>() || !params["n"].is<double>() ||
+        !CalibrationMode::validParameters(params["A"].as<double>(), params["n"].as<double>())) {
+      rejectCommand(id,"INVALID_MODEL","Enter A from -100 to -10 dBm and n from 0.5 to 6.");
+      return;
+    }
+    if (!beginWebLifecycle(id)) return;
+    if (!calibrationMode.saveManualModel(params["A"].as<double>(), params["n"].as<double>())) {
+      endWebCommand("failed","Could not save A/n.");
+      return;
+    }
+    endWebCommand("success","A/n saved. The root will synchronize the nodes.");
+    return;
   }
   if (name=="identify") {
     const unsigned board=params["board"] | 0u;
@@ -335,27 +349,37 @@ void finishWebSniff() {
     queueCommandEvent(data);
   }
   const int side = weightedGridSide();
+  JsonDocument data;
+  data["squareSideMeters"] = side;
+  JsonArray rssiWindows = data["rssiWindows"].to<JsonArray>();
+  JsonArray sampleWindows = data["sampleWindows"].to<JsonArray>();
   Coordinates::Point modelPoint{};
-  if (side) {
-    unsigned validWindows = 0;
-    for (unsigned window = 1; window <= expected; ++window) {
-      float rssi[TEST_BOARD_COUNT] = {};
-      const auto reports = sniffCycleReports[String(window)].as<JsonObjectConst>();
-      for (unsigned i = 0; i < TEST_BOARD_COUNT; ++i) {
-        const auto report = reports[configuredMac(i + 1)];
-        const auto mean = report["RSSI"][target];
-        if (strcmp(report["Status"] | "", "ok") == 0 &&
-            (report["Samples"][target] | 0u) > 0 && mean.is<float>()) rssi[i] = mean.as<float>();
+  unsigned validWindows = 0;
+  for (unsigned window = 1; window <= expected; ++window) {
+    float rssi[TEST_BOARD_COUNT] = {};
+    JsonArray windowRssi = rssiWindows.add<JsonArray>();
+    JsonArray windowSamples = sampleWindows.add<JsonArray>();
+    const auto reports = sniffCycleReports[String(window)].as<JsonObjectConst>();
+    for (unsigned i = 0; i < TEST_BOARD_COUNT; ++i) {
+      const auto report = reports[configuredMac(i + 1)];
+      const auto mean = report["RSSI"][target];
+      const unsigned samples = strcmp(report["Status"] | "", "ok") == 0
+          ? (report["Samples"][target] | 0u) : 0u;
+      windowSamples.add(samples);
+      if (samples && mean.is<float>()) {
+        rssi[i] = mean.as<float>();
+        windowRssi.add(rssi[i]);
+      } else {
+        windowRssi.add(nullptr);
       }
-      // A zero reading signals a missing receiver to the estimator.
-      const auto point = weightedGridPosition(rssi, side);
-      if (!point.valid) continue;
-      modelPoint.x += point.x;
-      modelPoint.y += point.y;
-      ++validWindows;
     }
-    if (validWindows) modelPoint = {modelPoint.x / validWindows, modelPoint.y / validWindows, true};
+    const auto point = weightedGridPosition(rssi, side);
+    if (!point.valid) continue;
+    modelPoint.x += point.x;
+    modelPoint.y += point.y;
+    ++validWindows;
   }
+  if (validWindows) modelPoint = {modelPoint.x / validWindows, modelPoint.y / validWindows, true};
   const auto baseline = Coordinates::locateTarget(lastNodeCoordinates,ranges,TEST_BOARD_COUNT);
   auto targetPosition = baseline;
   if (modelPoint.valid) {
@@ -363,7 +387,7 @@ void finishWebSniff() {
     targetPosition.point = modelPoint;
     targetPosition.anchors = 4;
   }
-  JsonDocument data;commandEnvelope(data,activeCommandId,"data");data["kind"]="target";
+  commandEnvelope(data,activeCommandId,"data");data["kind"]="target";
   data["targetMac"]=target;data["layoutRoundId"]=lastCoordinateRound;
   data["layoutBootId"]=layoutBootId;data["layoutRevision"]=layoutRevision;
   data["anchors"]=targetPosition.anchors;data["ambiguous"]=targetPosition.ambiguous;
@@ -440,23 +464,28 @@ void finishAutoBatch() {
   event["layoutRevision"]=layoutRevision;
   JsonArray results=event["results"].to<JsonArray>();
   const int side = weightedGridSide();
+  event["squareSideMeters"] = side;
   for (size_t i=0;i<autoBatch.size();++i) {
     double ranges[Coordinates::MAX_NODES]={};
     float rssi[TEST_BOARD_COUNT]={};
     unsigned receivers=0;
     JsonObject row=results.add<JsonObject>();
     JsonArray samples=row["samples"].to<JsonArray>();
+    JsonArray receiverRssi = row["rssi"].to<JsonArray>();
     for (unsigned board=1;board<=TEST_BOARD_COUNT;++board) {
       const auto report=sniffReports[configuredMac(board)];
       const auto reading=report["BatchReadings"][i];
       if (strcmp(report["Status"] | "", "ok")!=0) {
         samples.add(nullptr);
+        receiverRssi.add(nullptr);
         continue;
       }
       const unsigned count=reading[0] | 0u;
       samples.add(count);
-      if (count<3) continue;
       const auto mean = reading[1];
+      if (count && mean.is<float>()) receiverRssi.add(mean.as<float>());
+      else receiverRssi.add(nullptr);
+      if (count<3) continue;
       if (mean.is<float>()) rssi[board-1] = mean.as<float>();
       const double metres=rssiToDistance(mean.as<double>(),report["A"],report["n"]);
       if (std::isfinite(metres) && metres>0) { ranges[board-1]=metres; ++receivers; }
