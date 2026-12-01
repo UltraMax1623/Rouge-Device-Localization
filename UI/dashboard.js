@@ -3,6 +3,7 @@
   const labels={autoscan:"Auto Scan",focus:"Focus",conf:"Node configuration",sniff:"Wi-Fi target capture",status:"Network status",calibrate:"A/n calibration",diagnose:"Measurement diagnostics",identify:"Identify board",set_an:"Set A/n"};
   const terminal=byId("terminalOutput"), result=byId("commandResult");
   const operationMode=byId("operationMode");
+  const modelLabels = { "random-forest": "Random Forest", "weighted-grid": "Weighted Grid" };
   const boardSelect=byId("boardSelect");
   const identifyBoard=byId("identifyBoard");
   const defaultNodes=[1,2,3,4].map(board=>({board}));
@@ -52,7 +53,7 @@
       info.append(element("strong",candidate.mac),element("span",`Channel ${candidate.channel} · ${candidate.count} packets`,"muted"));
       const estimate=batchCommandId===shortlist.commandId && batchResults.find(item=>sameMac(item.mac,candidate.mac));
       if (estimate) {
-        const method=estimate.method==="weighted-grid" ? "Weighted grid" : "Estimate";
+        const method=modelLabels[estimate.method] || "Estimate";
         info.append(element("span",Number.isFinite(estimate.x) ? `${method} (${estimate.x.toFixed(2)}, ${estimate.y.toFixed(2)}) m` : estimate.status,"muted"));
         if (estimate.samples) {
           info.append(element("span",`Packets at nodes 01–04: ${estimate.samples.map(count=>count ?? "—").join(" / ")}`,"muted"));
@@ -268,7 +269,7 @@
     }
     if(data.kind==="target") {
       const item=card("target","Target position",data.targetMac,data.position?.status||"unavailable");
-      const method=data.position?.method==="weighted-grid" ? "Weighted grid" :
+      const method=modelLabels[data.position?.method] ||
         `Fit RMSE: ${number(data.position?.fitRmseMeters)} m`;
       item.append(element("div",`Position: ${positionText(data.position)} · Receivers: ${data.anchors} · ${method}`,"result-position"));
       item.append(element("p",data.message,"result-progress"));
@@ -282,25 +283,6 @@
       item.append(element("div",`${positionLabel}: ${positionText(data.position)}${data.kind==="sniff"?` · Valid windows ${data.windowNumbers?.join(", ")||"none"} (${data.validCycles}/${data.cycles}) · Channel ${data.channel}`:""}`,"result-position"));
       if (data.distances?.length) item.append(table(["MEASURED TARGET","DISTANCE"],data.distances.map(row=>[row.targetMac,Number.isFinite(row.meters)?number(row.meters,2)+" m":row.status||"Unavailable"])));
     }
-  }
-  function renderPcModels(data) {
-    const rows = data.kind === "batch" ? data.results : [{ mac:data.targetMac, pcModels:data.pcModels }];
-    if (!rows?.some(row => row.pcModels)) return;
-    byId("pcModelComparison").hidden = false;
-    const round = data.roundNumber ? `Round ${data.roundNumber} · ` : "";
-    const side = data.squareSideMeters ? `${data.squareSideMeters} m square · ` : "";
-    byId("pcModelSummary").textContent = `${round}${side}Coordinates in metres relative to Root 01.`;
-    const methods = ["ridge", "knn", "forest", "mlp", "weightedGrid"];
-    byId("pcModelResults").replaceChildren(table(
-      ["Target", "RSSI 01–04 (dBm)", "Windows", "Ridge", "k-NN", "Random Forest", "Small MLP", "Weighted Grid", "Status"],
-      rows.map(({mac, pcModels: comparison}) => [
-        mac,
-        comparison?.meanRssi?.map(value => number(value, 1)).join(" / ") ?? "—",
-        comparison?.windowsTotal ? `${comparison.windowsUsed}/${comparison.windowsTotal}` : "—",
-        ...methods.map(method => comparison?.estimates?.[method] ? positionText(comparison.estimates[method]) : "—"),
-        comparison?.status || ""
-      ])
-    ));
   }
   function receive(data) {
     window.dispatchEvent(new CustomEvent("console-message",{detail:data}));
@@ -316,7 +298,6 @@
         batchResults = [];
         dismissedCandidates.clear();
         byId("autoScanShortlist").replaceChildren();
-        byId("pcModelComparison").hidden = true;
       }
       latestRounds=data;
       queuedFocus=data.selection;
@@ -359,7 +340,6 @@
     if(data.type==="command_event") {
       const key=`${data.commandId}:${data.sequence??JSON.stringify(data)}`;
       if(seen.has(key))return;seen.add(key);if(seen.size>2048)seen.delete(seen.values().next().value);
-      if (data.kind === "batch" || data.kind === "target") renderPcModels(data);
       if(data.kind==="shortlist") {showShortlist(data);return;}
       if(data.kind==="batch") {batchCommandId=data.commandId;batchResults=data.results;renderShortlist();}
       block(data.commandId,data.command);

@@ -119,24 +119,11 @@ async function connect(url, state = {}) {
       const selection=await fetch(base+"/api/command",{method:"POST",headers:{"Content-Type":"application/json"},
         body:JSON.stringify({command:"focus",params:{mac,channel:6,scanId:request.commandId}})});
       assert.equal(selection.status,202);
-      emit({phase:"data",kind:"batch",squareSideMeters:2,results:[
-        {mac,rssi:[-54,-57,-59,-60],samples:[3,5,4,3]},
-        {mac:"223344556677",rssi:[-54,-57,-59,-60],samples:[3,5,4,2]}
-      ]});
+      emit({phase:"data",kind:"batch",results:[{mac,x:0.6,y:0.8,method:"random-forest"}]});
       const batch=await ui.next(value=>value.commandId===request.commandId&&value.kind==="batch");
-      assert.deepEqual(Object.keys(batch.results[0].pcModels.estimates),["ridge","knn","forest","mlp","weightedGrid"]);
-      assert.deepEqual(batch.results[0].pcModels.meanRssi,[-54,-57,-59,-60]);
-      assert.ok(Math.abs(batch.results[0].pcModels.estimates.weightedGrid.x-0.766987)<1e-5);
-      assert.match(batch.results[1].pcModels.status,/complete four-receiver window/);
+      assert.deepEqual(batch.results,[{mac,x:0.6,y:0.8,method:"random-forest"}]);
     }
-    if (index===2) {
-      emit({phase:"data",kind:"target",targetMac:mac,position:{x:1,y:2},squareSideMeters:2,
-        rssiWindows:[[-54,-57,-59,-60],[-54,null,-59,-60]],sampleWindows:[[1,2,3,4],[1,0,3,4]]});
-      const target=await ui.next(value=>value.commandId===request.commandId&&value.kind==="target");
-      assert.equal(target.pcModels.windowsUsed,1);
-      assert.equal(target.pcModels.windowsTotal,2);
-      assert.ok(Number.isFinite(target.pcModels.estimates.mlp.y));
-    }
+    if (index===2) emit({phase:"data",kind:"target",targetMac:mac,position:{x:1,y:2,method:"random-forest"}});
     if (index===6) emit({phase:"error",code:"START_ACK_FAILED",message:"Start acknowledgement failed."});
     emit({phase:"end",status:index===0 || index===2 ? "success" : "failed"});
     const ended=await ui.next(value=>value.previousRound?.id===request.commandId && !value.currentRound);

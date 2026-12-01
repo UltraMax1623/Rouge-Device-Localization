@@ -32,8 +32,6 @@ const nodes = [
   { board: 2, mac: "02", x: 1, y: 0, rangesMeters: [4, 0] }
 ];
 const layout = { layoutBootId: 10, layoutRevision: 1, layoutSource: "estimated", nodes };
-const prediction = document.getElementById("mapPrediction");
-prediction.value = "root";
 window.nodeMap.applyLayout(layout);
 assert.equal(graph.edges().length, 1);
 assert.equal(graph.edges()[0].data("label"), "3.00 m");
@@ -58,8 +56,8 @@ const batch = results => window.nodeMap.event({
   command: "autoscan", phase: "data", kind: "batch", layoutBootId: 10, layoutRevision: 4, results
 });
 const phone = () => graph.getElementById("phone");
-batch([{ mac: "tablet", x: 0.5, y: 1, method: "weighted-grid", rangePosition: { x: 0.6, y: 1 } }]);
-assert.equal(graph.getElementById("range-tablet").length, 0);
+batch([{ mac: "tablet", x: 0.5, y: 1, method: "random-forest" }]);
+assert.equal(graph.nodes(".target").filter(node => node.data("targetMac") === "tablet").length, 1);
 assert.equal(graph.edges(".predicted-range").length, 2);
 assert.equal(graph.getElementById("target-tablet-01").data("label"), "1.12 m");
 assert.equal(graph.getElementById("target-tablet-01").target().id(), "tablet");
@@ -97,36 +95,7 @@ batch([{ mac: "tablet", status: "No estimate" }]);
 assert.equal(graph.getElementById("tablet").length, 0);
 batch([{ mac: "tablet", x: 0.7, y: 0.8 }]);
 assert.equal(graph.getElementById("tablet").data("coordinates").x, 0.7);
-const estimates = {
-  ridge: { x: 0.2, y: 0.3 },
-  knn: { x: 0.35, y: 0.4 },
-  forest: { x: 0.4, y: 0.5 },
-  mlp: { x: 0.5, y: 0.6 },
-  weightedGrid: { x: 0.6, y: 0.7 }
-};
-batch([{ mac: "tablet", pcModels: { estimates } }]);
-assert.equal(graph.getElementById("tablet").data("coordinates").x, 0.7);
-prediction.value = "all";
-prediction.onchange();
-assert.equal(graph.nodes(".pc-prediction").length, 5);
-assert.equal(graph.getElementById("tablet").length, 0);
-assert.equal(graph.getElementById("phone").length, 1);
-graph.getElementById("pc-ridge-tablet").emit("tap");
-assert.match(document.getElementById("mapDetails").textContent, /Ridge: \(0[.]200, 0[.]300\)/);
-batch([{ mac: "tablet", x: 0.9, y: 1 }]);
-assert.equal(graph.nodes(".pc-prediction").length, 5);
-prediction.value = "knn";
-prediction.onchange();
-assert.equal(graph.nodes(".pc-prediction").length, 1);
-assert.equal(graph.getElementById("pc-knn-tablet").data("coordinates").x, 0.35);
-assert.equal(graph.edges(".predicted-range").length, 2);
-graph.getElementById("pc-knn-tablet").emit("cxttap");
-remove.onclick();
-prediction.value = "all";
-prediction.onchange();
-assert.equal(graph.nodes(".pc-prediction").length, 0);
-assert.equal(graph.getElementById("tablet").length, 0);
 window.nodeMap.applyLayout({ ...layout, layoutRevision: 5 });
 assert.equal(graph.nodes(".target").length, 0);
 graph.destroy();
-console.log("PASS map links, live PC model overlays, persistent target updates, and right-click removal");
+console.log("PASS map links, single Random Forest prediction, persistent target updates, and right-click removal");

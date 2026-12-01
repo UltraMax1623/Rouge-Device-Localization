@@ -168,8 +168,6 @@
     #scanRounds p { margin: .3rem 0; overflow-wrap: anywhere; }
     #autoScanShortlist:empty, #message:empty { display: none; }
     #autoScanShortlist { max-height: 300px; overflow: auto; }
-    #pcModelComparison { overflow-x: auto; }
-    #pcModelComparison td { white-space: nowrap; }
     .candidate-list { list-style: none; padding: 0; margin: 0; }
     .candidate-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 0; border-top: 1px solid #e5ebf2; }
     .candidate-info { flex: 1 1 135px; overflow-wrap: anywhere; font-size: 13px; }
@@ -191,8 +189,6 @@
     .map-header p { margin: 10px 0 0; font-size: 13px; }
     .map-header button { padding: 7px 10px; }
     .map-scroll-control { display: inline-flex; align-items: center; gap: 5px; color: #536772; font-size: 12px; }
-    .map-model-control { display: inline-flex; align-items: center; gap: 8px; margin-top: 8px; }
-    .map-model-control select { width: auto; }
     .map-view { position: relative; flex: 1; min-height: 0; background: #f3f7f7; }
     .map-view .map { position: absolute; inset: 0; height: auto; border: 0; border-radius: 0; }
     .map-target-menu { position: absolute; z-index: 5; box-shadow: 0 3px 12px #182e4433; }
@@ -488,17 +484,6 @@
                 <label class="map-scroll-control"><input id="mapScrollZoom" type="checkbox"> Scroll to zoom</label>
               </div>
             </div>
-            <label class="map-model-control" for="mapPrediction">Show predictions
-              <select id="mapPrediction">
-                <option value="all">All PC models</option>
-                <option value="ridge">Ridge</option>
-                <option value="knn">k-NN</option>
-                <option value="forest">Random Forest</option>
-                <option value="mlp">Small MLP</option>
-                <option value="weightedGrid">Weighted Grid</option>
-                <option value="root">Root estimate</option>
-              </select>
-            </label>
             <p id="mapStatus" class="muted" role="status">Waiting for anchor positions.</p>
           </div>
           <div class="map-view">
@@ -613,11 +598,6 @@
         <div id="currentScanRound"></div><div id="previousScanRound"></div>
       </section>
       <section id="autoScanShortlist" class="card" hidden></section>
-      <section id="pcModelComparison" class="card" hidden aria-labelledby="pcModelHeading">
-        <h2 id="pcModelHeading">PC model comparison</h2>
-        <p id="pcModelSummary" class="muted"></p>
-        <div id="pcModelResults"></div>
-      </section>
       </div>
       </div>
     </div>

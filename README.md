@@ -42,21 +42,15 @@ fix, then rebuild the normal-node firmware with the same library.
 
 ## Dashboard
 
-### Live PC model comparison
+Root 01 runs the 32-tree Random Forest selected from the model competition.
+Configure a measured **1, 2, or 3 m square** and then use **Auto Scan**, **Focus**,
+or **Sniff**. With a complete four-receiver RSSI window, the root produces a
+Random Forest position. If that model cannot run, the root can show the
+range-based estimate when sufficient readings are available.
 
-Use **Configure → Measured square** with a side of **1, 2, or 3 m**, then run
-**Auto Scan**, **Focus**, or **Sniff**. In **PC model comparison**, Ridge, k-NN,
-Random Forest, Small MLP, and Weighted Grid use the same per-window RSSI means
-in board order 01–04. The PC uses complete four-receiver windows and averages
-each model's positions across valid windows. An Auto Scan batch requires at
-least three packets per receiver. The comparisons do not change map positions.
-
-This requires the updated root firmware and PC server. The bundled model data
-lets the server run inference in Node.js. The initial regressors were trained
-on 2,250 labeled capture windows from 1–3 m squares, including 53 measured
-windows. To train on a new collection with the same CSV columns and split,
-run `python ml/export_pc_models.py --csv path/to/windows.csv` and restart the
-server. Export requires NumPy and scikit-learn.
+The separate local competition branch preserves the PC comparison and its
+model data. To regenerate the embedded forest, pass that branch's
+`UI/models/live-regressors.json` to `python ml/export_root_forest.py`.
 
 Run `npm ci --prefix UI`, then `npm start --prefix UI`. Open
 `http://127.0.0.1:3000` on the backend PC. On Windows, you can also run

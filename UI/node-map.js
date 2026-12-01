@@ -15,23 +15,14 @@
   let inspectedId = null;
   const mapHint = "Click a marker or line to isolate its label. Right-click a target to remove it.";
   const removeButton = document.getElementById("mapRemoveTarget");
-  const prediction = document.getElementById("mapPrediction");
   const hasPosition = point => Number.isFinite(point?.x) && Number.isFinite(point?.y);
-  const pcModels = {
-    ridge: { label: "Ridge", color: "#913ba5", shape: "ellipse" },
-    knn: { label: "k-NN", color: "#087e8b", shape: "triangle" },
-    forest: { label: "Random Forest", color: "#267343", shape: "round-rectangle" },
-    mlp: { label: "Small MLP", color: "#bb4129", shape: "pentagon" },
-    weightedGrid: { label: "Weighted Grid", color: "#ce8000", shape: "diamond" }
-  };
-  const hasPcPosition = estimates => Object.keys(pcModels).some(model => hasPosition(estimates?.[model]));
+  const modelLabels = { "random-forest": "Random Forest", "weighted-grid": "Weighted Grid" };
   const keyFor = event => `${event.layoutBootId}:${event.layoutRevision}`;
   const sniffReports=new Map();
   if (typeof cytoscape !== "function") {
     status.textContent = "Map library unavailable. Run npm install in UI and restart the backend.";
     emptyState.hidden = true;
     scrollZoom.disabled = true;
-    prediction.disabled = true;
     window.nodeMap = { event() {} }; return;
   }
   const antenna = document.createElement("canvas");
@@ -84,12 +75,6 @@
         "z-index": 2, "font-weight": 700, "text-background-color": "#ffffff",
         "text-background-opacity": 0.9, "text-background-padding": 2
       } },
-      { selector: "node.pc-prediction", style: {
-        "background-color": "data(color)", shape: "data(shape)",
-        width: 23, height: 23, "border-width": 2, "z-index": 3,
-        "font-size": 11, "font-weight": 700, "text-background-color": "#fff",
-        "text-background-opacity": 0.92, "text-background-padding": 2
-      } },
       { selector: "edge", style: { label: "data(label)", width: 2, "line-color": "#9eafc2",
         "font-size": 11, "text-background-color": "#fff", "text-background-opacity": 0.9 } },
       { selector: "edge.sniff", style: { "line-color":"#d8a244", "line-style":"dashed" } },
@@ -116,18 +101,11 @@
   document.getElementById("mapZoomIn").onclick = () => graph.zoom(graph.zoom()*1.3);
   document.getElementById("mapZoomOut").onclick = () => graph.zoom(graph.zoom()/1.3);
   scrollZoom.onchange = () => graph.userZoomingEnabled(scrollZoom.checked);
-  prediction.onchange = () => {
-    closeTargetMenu();
-    graph.nodes(".target").remove();
-    for (const [mac, reading] of targets) drawTarget(mac, reading);
-    refreshInspection();
-    fitMap();
-  };
   function showNodeDetails(node) {
     if (node.hasClass("target")) {
       const point = node.data("coordinates");
-      const method = node.data("predictionLabel") || (point.method === "weighted-grid" ? "Weighted grid" :
-        node.id() === node.data("targetMac") ? "Range-based estimate" : "Possible range-based position");
+      const method = modelLabels[point.method] ||
+        (node.id() === node.data("targetMac") ? "Range-based estimate" : "Possible range-based position");
       const distances = node.connectedEdges(".predicted-range").map(edge =>
         `Node ${edge.source().id().slice(-2)}: ${edge.data("label")}`);
       details.textContent = [
@@ -213,19 +191,6 @@
     if (inspectedId === null) details.textContent = "A new position update can place this target on the map again.";
   };
 
-  function drawPrediction(mac, id, point, model, compare) {
-    const scale = graph.scratch("metreScale") || 80;
-    const { label, color, shape } = model;
-    const coordinates = `(${point.x.toFixed(2)}, ${point.y.toFixed(2)}) m`;
-    const device = compare ? mac.slice(-5) : mac;
-    graph.add({
-      data: { id, label: `${label} · ${device}\n${coordinates}`, coordinates: point, targetMac: mac,
-        predictionLabel: label, color, shape },
-      classes: "target pc-prediction",
-      position: { x: point.x * scale, y: -point.y * scale }
-    });
-    if (!compare) drawTargetLinks(id, point, true);
-  }
   function drawTargetLinks(id, point, predicted, ranges = []) {
     for (const report of predicted ? reports.values() : ranges) {
       const anchor = report.reporterMac;
@@ -240,25 +205,14 @@
     }
   }
   function drawTarget(mac, reading) {
-    const { position, estimates, alternatives = [], ranges = [], batch } = reading;
-    const mode = prediction.value;
-    if (mode === "all" && hasPcPosition(estimates)) {
-      for (const [key, model] of Object.entries(pcModels)) {
-        if (hasPosition(estimates[key])) drawPrediction(mac, `pc-${key}-${mac}`, estimates[key], model, true);
-      }
-      return;
-    }
-    if (Object.hasOwn(pcModels, mode)) {
-      if (hasPosition(estimates?.[mode])) drawPrediction(mac, `pc-${mode}-${mac}`, estimates[mode], pcModels[mode], false);
-      return;
-    }
+    const { position, alternatives = [], ranges = [], batch } = reading;
     const scale = graph.scratch("metreScale") || 80;
     if (hasPosition(position) && graph.getElementById(mac).empty()) {
-      const method = position.method === "weighted-grid" ? "Weighted grid" : batch ? "" : "Range-based";
+      const method = modelLabels[position.method] || (batch ? "" : "Range-based");
       const label = [mac, method, `(${position.x.toFixed(2)}, ${position.y.toFixed(2)}) m`].filter(Boolean).join("\n");
       graph.add({data:{id:mac,label,coordinates:position,targetMac:mac},classes:batch ? "target batch-target" : "target",
         position:{x:position.x*scale,y:-position.y*scale}});
-      drawTargetLinks(mac, position, position.method === "weighted-grid", ranges);
+      drawTargetLinks(mac, position, Boolean(modelLabels[position.method]), ranges);
     }
     for (const [index, point] of alternatives.entries()) {
       graph.add({data:{id:`alternative-${mac}-${index}`,label:`Possible target ${index+1}`,coordinates:point,targetMac:mac},
@@ -267,21 +221,17 @@
   }
   function updateTarget(mac, reading) {
     if (menuTarget === mac) closeTargetMenu();
-    const old = targets.get(mac);
-    const rootResult = hasPosition(reading.position) || reading.alternatives?.length ? reading : old;
-    const latest = { ...rootResult, estimates: hasPcPosition(reading.estimates) ? reading.estimates : old?.estimates };
-    targets.set(mac, latest);
+    targets.set(mac, reading);
     targetElements(mac).remove();
-    drawTarget(mac, latest);
+    drawTarget(mac, reading);
     if (inspectedId !== null) refreshInspection();
   }
   function applyBatch(event) {
     const firstTargets = targets.size === 0;
     let updated = 0;
     for (const point of event.results) {
-      const estimates = point.pcModels?.estimates;
-      if (!hasPosition(point) && !hasPcPosition(estimates)) continue;
-      updateTarget(point.mac, {position:point,estimates,batch:true});
+      if (!hasPosition(point)) continue;
+      updateTarget(point.mac, {position:point,batch:true});
       updated++;
     }
     status.textContent = `Updated ${updated}/${event.results.length} shortlist positions. ${targets.size} saved target positions on the map.`;
@@ -399,12 +349,10 @@
         pendingSniffEnd=targetResult && layoutKey!==`${targetResult.layoutBootId}:${targetResult.layoutRevision}` ? event.command : false;
         if(pendingSniffEnd)return;
         const alternatives = (targetResult?.positionAlternatives || []).filter(hasPosition);
-        const estimates = targetResult?.pcModels?.estimates;
-        if (hasPosition(targetResult?.position) || alternatives.length || hasPcPosition(estimates)) {
+        if (hasPosition(targetResult?.position) || alternatives.length) {
           const firstTarget = targets.size === 0;
           updateTarget(targetResult.targetMac, {
             position: targetResult.position,
-            estimates,
             alternatives,
             ranges: [...sniffReports.values()]
           });

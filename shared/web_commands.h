@@ -1,8 +1,8 @@
 #pragma once
 #include "target_position.h"
 #include "measured_layout.h"
-#if CONFIG_IDF_TARGET_ESP32S3 && TEST_BOARD_COUNT == 4
-#include "weighted_grid_locator.h"
+#if TEST_BOARD_COUNT == 4
+#include "random_forest_locator.h"
 #endif
 
 // Root-only command handlers. Normal nodes continue using the existing mesh protocol.
@@ -284,8 +284,8 @@ void processWebControl() {
 }
 
 
-static int weightedGridSide() {
-#if CONFIG_IDF_TARGET_ESP32S3 && TEST_BOARD_COUNT == 4
+static int randomForestSide() {
+#if TEST_BOARD_COUNT == 4
   if (!lastLayoutMeasured || !lastNodeCoordinates.valid || webCancelled ||
       timeSlicing.captureFailure().length()) return 0;
   const auto &points = lastNodeCoordinates.points;
@@ -304,10 +304,10 @@ static int weightedGridSide() {
 #endif
 }
 
-static Coordinates::Point weightedGridPosition(const float (&rssi)[TEST_BOARD_COUNT], int side) {
-#if CONFIG_IDF_TARGET_ESP32S3 && TEST_BOARD_COUNT == 4
+static Coordinates::Point randomForestPosition(const float (&rssi)[TEST_BOARD_COUNT], int side) {
+#if TEST_BOARD_COUNT == 4
   float x, y;
-  if (side && Locator::predict(rssi, side, x, y)) return {x, y, true};
+  if (side && RandomForestLocator::predict(rssi, side, x, y)) return {x, y, true};
 #endif
   return {};
 }
@@ -348,57 +348,37 @@ void finishWebSniff() {
     if(valid) reading["meters"]=ranges[board-1];else reading["meters"]=nullptr;
     queueCommandEvent(data);
   }
-  const int side = weightedGridSide();
-  JsonDocument data;
-  data["squareSideMeters"] = side;
-  JsonArray rssiWindows = data["rssiWindows"].to<JsonArray>();
-  JsonArray sampleWindows = data["sampleWindows"].to<JsonArray>();
+  const int side = randomForestSide();
   Coordinates::Point modelPoint{};
   unsigned validWindows = 0;
-  for (unsigned window = 1; window <= expected; ++window) {
+  for (unsigned window = 1; side && window <= expected; ++window) {
     float rssi[TEST_BOARD_COUNT] = {};
-    JsonArray windowRssi = rssiWindows.add<JsonArray>();
-    JsonArray windowSamples = sampleWindows.add<JsonArray>();
     const auto reports = sniffCycleReports[String(window)].as<JsonObjectConst>();
     for (unsigned i = 0; i < TEST_BOARD_COUNT; ++i) {
       const auto report = reports[configuredMac(i + 1)];
       const auto mean = report["RSSI"][target];
       const unsigned samples = strcmp(report["Status"] | "", "ok") == 0
           ? (report["Samples"][target] | 0u) : 0u;
-      windowSamples.add(samples);
-      if (samples && mean.is<float>()) {
-        rssi[i] = mean.as<float>();
-        windowRssi.add(rssi[i]);
-      } else {
-        windowRssi.add(nullptr);
-      }
+      if (samples && mean.is<float>()) rssi[i] = mean.as<float>();
     }
-    const auto point = weightedGridPosition(rssi, side);
+    const auto point = randomForestPosition(rssi, side);
     if (!point.valid) continue;
     modelPoint.x += point.x;
     modelPoint.y += point.y;
     ++validWindows;
   }
   if (validWindows) modelPoint = {modelPoint.x / validWindows, modelPoint.y / validWindows, true};
-  const auto baseline = Coordinates::locateTarget(lastNodeCoordinates,ranges,TEST_BOARD_COUNT);
-  auto targetPosition = baseline;
-  if (modelPoint.valid) {
-    targetPosition = {};
-    targetPosition.point = modelPoint;
-    targetPosition.anchors = 4;
-  }
-  commandEnvelope(data,activeCommandId,"data");data["kind"]="target";
+  const auto targetPosition = modelPoint.valid
+      ? Coordinates::Target{modelPoint, {}, 4}
+      : Coordinates::locateTarget(lastNodeCoordinates,ranges,TEST_BOARD_COUNT);
+  JsonDocument data;commandEnvelope(data,activeCommandId,"data");data["kind"]="target";
   data["targetMac"]=target;data["layoutRoundId"]=lastCoordinateRound;
   data["layoutBootId"]=layoutBootId;data["layoutRevision"]=layoutRevision;
   data["anchors"]=targetPosition.anchors;data["ambiguous"]=targetPosition.ambiguous;
-  if (modelPoint.valid && baseline.point.valid) {
-    data["rangePosition"]["x"] = baseline.point.x;
-    data["rangePosition"]["y"] = baseline.point.y;
-  }
   if(targetPosition.point.valid) {
     data["position"]["x"]=targetPosition.point.x;data["position"]["y"]=targetPosition.point.y;
     data["position"]["status"]="estimated";
-    if (modelPoint.valid) data["position"]["method"]="weighted-grid";
+    if (modelPoint.valid) data["position"]["method"]="random-forest";
     else data["position"]["fitRmseMeters"]=targetPosition.rmse;
   } else { data["position"]["x"]=nullptr;data["position"]["y"]=nullptr;data["position"]["status"]=targetPosition.ambiguous ? "ambiguous" : "unavailable"; }
   if(targetPosition.alternatives[0].valid) {
@@ -408,7 +388,7 @@ void finishWebSniff() {
       candidate["x"]=point.x;candidate["y"]=point.y;
     }
   }
-  data["message"]=modelPoint.valid ? "Weighted-grid estimate from complete four-receiver RSSI windows." :
+  data["message"]=modelPoint.valid ? "Random Forest estimate from complete four-receiver RSSI windows." :
       !lastNodeCoordinates.valid ? "Run Configure to establish anchor positions before locating a target." :
       targetPosition.alternatives[0].valid ? "The two receiver ranges allow either marked position." :
       targetPosition.ambiguous ? "A unique position requires readings from three non-collinear receivers." :
@@ -463,36 +443,31 @@ void finishAutoBatch() {
   event["layoutBootId"]=layoutBootId;
   event["layoutRevision"]=layoutRevision;
   JsonArray results=event["results"].to<JsonArray>();
-  const int side = weightedGridSide();
-  event["squareSideMeters"] = side;
+  const int side = randomForestSide();
   for (size_t i=0;i<autoBatch.size();++i) {
     double ranges[Coordinates::MAX_NODES]={};
     float rssi[TEST_BOARD_COUNT]={};
     unsigned receivers=0;
     JsonObject row=results.add<JsonObject>();
     JsonArray samples=row["samples"].to<JsonArray>();
-    JsonArray receiverRssi = row["rssi"].to<JsonArray>();
     for (unsigned board=1;board<=TEST_BOARD_COUNT;++board) {
       const auto report=sniffReports[configuredMac(board)];
       const auto reading=report["BatchReadings"][i];
       if (strcmp(report["Status"] | "", "ok")!=0) {
         samples.add(nullptr);
-        receiverRssi.add(nullptr);
         continue;
       }
       const unsigned count=reading[0] | 0u;
       samples.add(count);
-      const auto mean = reading[1];
-      if (count && mean.is<float>()) receiverRssi.add(mean.as<float>());
-      else receiverRssi.add(nullptr);
       if (count<3) continue;
+      const auto mean = reading[1];
       if (mean.is<float>()) rssi[board-1] = mean.as<float>();
       const double metres=rssiToDistance(mean.as<double>(),report["A"],report["n"]);
       if (std::isfinite(metres) && metres>0) { ranges[board-1]=metres; ++receivers; }
     }
-    const auto modelPoint = weightedGridPosition(rssi, side);
-    const auto baseline = Coordinates::locateTarget(lastNodeCoordinates,ranges,TEST_BOARD_COUNT);
-    const auto point = modelPoint.valid ? modelPoint : baseline.point;
+    const auto modelPoint = randomForestPosition(rssi, side);
+    const auto point = modelPoint.valid ? modelPoint
+        : Coordinates::locateTarget(lastNodeCoordinates,ranges,TEST_BOARD_COUNT).point;
     const auto &mac=autoBatch[i].mac;
     char address[18];
     snprintf(address,sizeof(address),"%02X:%02X:%02X:%02X:%02X:%02X",mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
@@ -501,14 +476,8 @@ void finishAutoBatch() {
     if (point.valid) {
       row["x"]=point.x;
       row["y"]=point.y;
-      row["status"]=modelPoint.valid ? "Weighted grid" : "Estimated";
-      if (modelPoint.valid) {
-        row["method"]="weighted-grid";
-        if (baseline.point.valid) {
-          row["rangePosition"]["x"] = baseline.point.x;
-          row["rangePosition"]["y"] = baseline.point.y;
-        }
-      }
+      row["status"]=modelPoint.valid ? "Random Forest" : "Estimated";
+      if (modelPoint.valid) row["method"]="random-forest";
     } else row["status"]=!lastNodeCoordinates.valid ? "Configure nodes first" :
         receivers<3 ? "Insufficient samples" : "Position unavailable";
   }

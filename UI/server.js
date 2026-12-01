@@ -13,7 +13,6 @@ const PAGE_PATH = path.join(__dirname, "page.html");
 const SERVER_BUILD = createHash("sha256").update(fs.readFileSync(__filename)).digest("hex");
 
 const { parseCommand, parseControl, names: allowedCommands } = require("./commands");
-const { addLiveModelResults } = require("./live-models");
 
 function localOperator(request) {
   const address = request.socket.remoteAddress;
@@ -428,7 +427,6 @@ webSockets.on("connection", (socket, request) => {
           message.expiresAt = Date.now() + 120000;
           autoShortlist = message;
         }
-        addLiveModelResults(message);
         if (message.command === "autoscan" && message.kind === "batch") lastAutoBatch = message;
         if (currentRound?.id === message.commandId) {
           message.roundNumber = currentRound.number;
